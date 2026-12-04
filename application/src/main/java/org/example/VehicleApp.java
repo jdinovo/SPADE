@@ -212,8 +212,16 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                 }
             }
         } else {
-            // clear perception once no longer relevant
             lastPerception = null;
+            if (shouldLogVehicleData()) {
+                try {
+                    logWriter.write(String.format("TL_PERCEPTION_ABSENT,%d%n",
+                            getOs().getSimulationTime()));
+                    logWriter.flush();
+                } catch (IOException e) {
+                    getLog().error("Failed writing absent perception log entry", e);
+                }
+            }
         }
 
 //        for (TrafficLightObject tl : perceivedLights) {

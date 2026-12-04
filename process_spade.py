@@ -17,9 +17,11 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parent
 INTERVAL_NS = 100_000_000
-MESSAGE_TTL_SECONDS = 2.0
-MESSAGE_TTL_NS = int(MESSAGE_TTL_SECONDS * 1_000_000_000)
-PROCESSOR_VERSION = 2
+CAM_MESSAGE_TTL_SECONDS = 2.0
+CAM_MESSAGE_TTL_NS = int(CAM_MESSAGE_TTL_SECONDS * 1_000_000_000)
+SHARED_PERCEPTION_TTL_SECONDS = 2.0
+SHARED_PERCEPTION_TTL_NS = int(SHARED_PERCEPTION_TTL_SECONDS * 1_000_000_000)
+PROCESSOR_VERSION = 3
 FEATURES = [
     "vehicle_id", "route_id", "lane_id", "is_parked", "position", "heading",
     "speed", "throttle", "brake", "longitudinal_accel", "slope",
@@ -143,6 +145,10 @@ def load_vehicle_log(
                         "signal_green": int(row[8]), "camera_conf": float(row[9]),
                         "cur_vis_score": float(row[10]), "conf_vis_weighted": float(row[11]),
                     }))
+                elif kind == "TL_PERCEPTION_ABSENT":
+                    if len(row) != 2:
+                        raise ValueError("expected 2 fields")
+                    events.append((int(row[1]), "TL_ABSENT", {}))
                 elif kind == "SHARED_TL_PERCEPTION":
                     if len(row) != 14:
                         raise ValueError("expected 14 fields")
@@ -178,12 +184,16 @@ def load_vehicle_log(
 
 def shared_features(
     reports: list[dict[str, Any]],
-) -> tuple[list[str], list[list[float]], list[dict[str, Any]], int]:
+) -> tuple[list[str], list[list[float]], list[dict[str, Any]], int, list[dict[str, Any]]]:
     peers: dict[str, list[float]] = {}
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    grouped_by_peer: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for report in reports:
         peers.setdefault(report["vehicle_id"], report["vehicle_pos"])
         grouped[(report["signal_id"], report["incoming_lane"])].append(report)
+        grouped_by_peer[
+            (report["vehicle_id"], report["signal_id"], report["incoming_lane"])
+        ].append(report)
     perceptions = []
     for (signal_id, lane), rows in sorted(grouped.items()):
         counts = {
@@ -204,7 +214,40 @@ def shared_features(
             "camera_conf": mean("camera_conf"), "cur_vis_score": mean("cur_vis_score"),
             "conf_vis_weighted": mean("conf_vis_weighted"), "report_count": len(rows),
         })
-    return list(peers), list(peers.values()), perceptions, len(peers)
+    peer_perceptions: dict[str, dict[str, Any]] = {}
+    for (vehicle_id, signal_id, lane), rows in sorted(grouped_by_peer.items()):
+        peer = peer_perceptions.setdefault(vehicle_id, {
+            "vehicle_id": vehicle_id,
+            "vehicle_pos": rows[0]["vehicle_pos"],
+            "signal_perceptions": [],
+        })
+        counts = {
+            "RED": sum(item["signal_red"] for item in rows),
+            "YELLOW": sum(item["signal_yellow"] for item in rows),
+            "GREEN": sum(item["signal_green"] for item in rows),
+        }
+        phase = max(("RED", "YELLOW", "GREEN"), key=lambda item: counts[item])
+
+        def peer_mean(key: str) -> float:
+            return sum(item[key] for item in rows) / len(rows)
+
+        peer["signal_perceptions"].append({
+            "signal_id": signal_id,
+            "incoming_lane": lane,
+            "distance": peer_mean("distance"),
+            "angle_off_center": peer_mean("angle_off_center"),
+            "signal_red": int(phase == "RED"),
+            "signal_yellow": int(phase == "YELLOW"),
+            "signal_green": int(phase == "GREEN"),
+            "camera_conf": peer_mean("camera_conf"),
+            "cur_vis_score": peer_mean("cur_vis_score"),
+            "conf_vis_weighted": peer_mean("conf_vis_weighted"),
+            "report_count": len(rows),
+        })
+    return (
+        list(peers), list(peers.values()), perceptions, len(peers),
+        list(peer_perceptions.values()),
+    )
 
 
 def remap_lane_connections(raw: str, identifiers: RunIdRemapper) -> str:
@@ -228,6 +271,7 @@ def build_record(
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "run_id": run_id,
+        "record_schema_version": PROCESSOR_VERSION,
         "simulation_time_ns": timestamp,
         "label": label,
         "received_messages": current["received_messages"],
@@ -254,7 +298,9 @@ def build_record(
     if tl:
         row["tl_signal_id"] = identifiers.map("light", tl["signal_id"])
 
-    peer_ids, peer_positions, perceptions, peer_count = shared_features(current["shared"])
+    peer_ids, peer_positions, perceptions, peer_count, perceptions_by_peer = shared_features(
+        current["shared"],
+    )
     peer_ids = [identifiers.map("vehicle", peer_id) for peer_id in peer_ids]
     for perception in perceptions:
         perception["signal_id"] = identifiers.map("light", perception["signal_id"])
@@ -263,6 +309,7 @@ def build_record(
         "shared_vehicle_id": peer_ids if peer_count else 0,
         "shared_vehicle_pos": peer_positions if peer_count else 0,
         "shared_signal_perceptions": perceptions if peer_count else 0,
+        "shared_perceptions_by_peer": perceptions_by_peer,
     })
 
     for column, field in zip(FEATURES[29:35], (
@@ -287,7 +334,8 @@ def build_record(
 
 def process_scenario(
     scenario: Path, input_root: Path, output_root: Path,
-    message_ttl_ns: int = MESSAGE_TTL_NS,
+    cam_message_ttl_ns: int = CAM_MESSAGE_TTL_NS,
+    shared_perception_ttl_ns: int = SHARED_PERCEPTION_TTL_NS,
 ) -> tuple[int, int, int]:
     attack_class = scenario.parent.parent.parent.name
     label_times, label_values = load_labels(scenario / "attack_labels.csv", attack_class)
@@ -299,8 +347,6 @@ def process_scenario(
 
     run_output = output_root.joinpath(*scenario.relative_to(input_root).parent.parts)
     run_output.mkdir(parents=True, exist_ok=True)
-    for output_file in run_output.glob("vehicle_*.json"):
-        output_file.unlink()
     count = 0
     benign_count = 0
     attack_count = 0
@@ -349,6 +395,8 @@ def process_scenario(
                     }
                 elif kind == "TL":
                     tl_latest = message
+                elif kind == "TL_ABSENT":
+                    tl_latest = None
                 elif kind == "SHARED":
                     sender = message["vehicle_id"]
                     report_key = (message["signal_id"], message["incoming_lane"])
@@ -367,11 +415,11 @@ def process_scenario(
                 }
             cam_latest = {
                 sender: message for sender, message in cam_latest.items()
-                if time - message["_received_at_ns"] <= message_ttl_ns
+                if time - message["_received_at_ns"] <= cam_message_ttl_ns
             }
             shared_latest = {
                 sender: snapshot for sender, snapshot in shared_latest.items()
-                if time - snapshot["received_at_ns"] <= message_ttl_ns
+                if time - snapshot["received_at_ns"] <= shared_perception_ttl_ns
             }
             label_index = bisect.bisect_right(label_times, time) - 1
             label = label_values[label_index] if label_index >= 0 else "BENIGN"
@@ -408,11 +456,16 @@ def process_scenario(
     return count, benign_count, attack_count
 
 
-def scenario_signature(scenario: Path, message_ttl_ns: int) -> dict[str, Any]:
+def scenario_signature(
+    scenario: Path,
+    cam_message_ttl_ns: int,
+    shared_perception_ttl_ns: int = SHARED_PERCEPTION_TTL_NS,
+) -> dict[str, Any]:
     sources = [scenario / "attack_labels.csv", *sorted(scenario.glob("*_veh_output.csv"))]
     return {
         "processor_version": PROCESSOR_VERSION,
-        "message_ttl_ns": message_ttl_ns,
+        "cam_message_ttl_ns": cam_message_ttl_ns,
+        "shared_perception_ttl_ns": shared_perception_ttl_ns,
         "sources": [
             {
                 "name": path.name,
@@ -448,15 +501,16 @@ def existing_scenario_outputs(
     signature: dict[str, Any],
 ) -> tuple[int, int, int] | None:
     marker = run_output / ".process_spade.json"
-    if marker.is_file():
-        try:
-            previous_signature = json.loads(
-                marker.read_text(encoding="utf-8"),
-            )["signature"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        if previous_signature != signature:
-            return None
+    if not marker.is_file():
+        return None
+    try:
+        previous_signature = json.loads(
+            marker.read_text(encoding="utf-8"),
+        )["signature"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if previous_signature != signature:
+        return None
 
     identifiers = RunIdRemapper(scenario.relative_to(input_root).parent.as_posix())
     expected_outputs: set[str] = set()
@@ -543,8 +597,18 @@ def main() -> int:
         help="return a failure status if any run is outside the split tolerance",
     )
     parser.add_argument(
-        "--message-ttl-seconds", type=float, default=MESSAGE_TTL_SECONDS, metavar="SECONDS",
-        help=f"discard CAM and shared-perception snapshots older than this (default: {MESSAGE_TTL_SECONDS:g}s)",
+        "--message-ttl-seconds", "--cam-message-ttl-seconds",
+        dest="cam_message_ttl_seconds", type=float, default=CAM_MESSAGE_TTL_SECONDS,
+        metavar="SECONDS",
+        help=f"discard CAM snapshots older than this (default: {CAM_MESSAGE_TTL_SECONDS:g}s)",
+    )
+    parser.add_argument(
+        "--shared-perception-ttl-seconds", type=float,
+        default=SHARED_PERCEPTION_TTL_SECONDS, metavar="SECONDS",
+        help=(
+            "discard shared-perception snapshots older than this "
+            f"(default: {SHARED_PERCEPTION_TTL_SECONDS:g}s)"
+        ),
     )
     args = parser.parse_args()
     input_root = args.input.expanduser().resolve()
@@ -561,8 +625,13 @@ def main() -> int:
         parser.error(f"no attack_labels.csv files found under {input_root}")
     if not math.isfinite(args.split_tolerance) or not 0 <= args.split_tolerance < 0.2:
         parser.error("--split-tolerance must be a finite value in [0, 0.2)")
-    if not math.isfinite(args.message_ttl_seconds) or args.message_ttl_seconds < 0:
+    if not math.isfinite(args.cam_message_ttl_seconds) or args.cam_message_ttl_seconds < 0:
         parser.error("--message-ttl-seconds must be a finite non-negative value")
+    if (
+        not math.isfinite(args.shared_perception_ttl_seconds)
+        or args.shared_perception_ttl_seconds < 0
+    ):
+        parser.error("--shared-perception-ttl-seconds must be a finite non-negative value")
     if output == input_root or input_root in output.parents:
         parser.error("output directory must be outside the input directory")
     if output.exists() and not output.is_dir():
@@ -571,11 +640,14 @@ def main() -> int:
 
     total = 0
     split_failures = 0
-    message_ttl_ns = int(args.message_ttl_seconds * 1_000_000_000)
+    cam_message_ttl_ns = int(args.cam_message_ttl_seconds * 1_000_000_000)
+    shared_perception_ttl_ns = int(args.shared_perception_ttl_seconds * 1_000_000_000)
     try:
         for scenario in scenarios:
             run_output = output.joinpath(*scenario.relative_to(input_root).parent.parts)
-            signature = scenario_signature(scenario, message_ttl_ns)
+            signature = scenario_signature(
+                scenario, cam_message_ttl_ns, shared_perception_ttl_ns,
+            )
             cached_counts = completed_scenario(run_output, signature)
             if cached_counts is None:
                 cached_counts = existing_scenario_outputs(
@@ -585,7 +657,8 @@ def main() -> int:
                     mark_scenario_complete(run_output, signature, cached_counts)
             if cached_counts is None:
                 written, benign, attack = process_scenario(
-                    scenario, input_root, output, message_ttl_ns,
+                    scenario, input_root, output, cam_message_ttl_ns,
+                    shared_perception_ttl_ns,
                 )
                 mark_scenario_complete(
                     run_output, signature, (written, benign, attack),

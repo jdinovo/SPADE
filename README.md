@@ -64,7 +64,8 @@ By default, the script reads `data/` and writes per-vehicle JSON files to
 
 - Records are generated at 10 Hz with vehicle, perception, and received-message data.
 - Vehicle, traffic-light, and intersection/RSU identifiers are replaced with deterministic pseudonyms scoped to each run. Reprocessing the same run produces the same identifiers, while identifiers differ across runs; references in CAM, shared-perception, SPaT, and MAP data stay consistent.
-- The latest CAM and shared-perception snapshot per transmitting vehicle is retained for 2 seconds; older snapshots are removed. Override this with `--message-ttl-seconds`.
+- The latest CAM snapshot per transmitting vehicle is retained for 2 seconds by default (`--message-ttl-seconds` or `--cam-message-ttl-seconds`). Shared-perception snapshots are also retained for 2 seconds by default (`--shared-perception-ttl-seconds`), and processed records preserve each peer's reports separately.
+- Vehicle logs record `TL_PERCEPTION_ABSENT` whenever no relevant traffic light is perceived, preventing the processor from carrying an old camera observation forward as if it were current.
 - Vehicle CSV logging starts within 100 m of the nearest MAP intersection and continues until the vehicle has passed it and is more than 100 m away.
 - Attack schedules emit one attack tick in every five-second block with a randomized run phase; the processor checks for a 20% attack split (default tolerance: 5 percentage points).
 - Replay, Sybil, and Impersonation use standalone RSUs; other attacks replace the traffic-light app.
