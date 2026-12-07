@@ -64,9 +64,40 @@ By default, the script reads `data/` and writes per-vehicle JSON files to
 
 - Records are generated at 10 Hz with vehicle, perception, and received-message data.
 - Vehicle, traffic-light, and intersection/RSU identifiers are replaced with deterministic pseudonyms scoped to each run. Reprocessing the same run produces the same identifiers, while identifiers differ across runs; references in CAM, shared-perception, SPaT, and MAP data stay consistent.
-- The latest CAM snapshot per transmitting vehicle is retained for 2 seconds by default (`--message-ttl-seconds` or `--cam-message-ttl-seconds`). Shared-perception snapshots are also retained for 2 seconds by default (`--shared-perception-ttl-seconds`), and processed records preserve each peer's reports separately.
+- The latest CAM snapshot per transmitting vehicle is retained for 2 seconds by default (`--message-ttl-seconds` or `--cam-message-ttl-seconds`). The latest shared-perception snapshot per peer is retained for 1 second by default (`--shared-perception-ttl-seconds`); reports are kept grouped by peer rather than pooled across peers.
 - Vehicle logs record `TL_PERCEPTION_ABSENT` whenever no relevant traffic light is perceived, preventing the processor from carrying an old camera observation forward as if it were current.
 - Vehicle CSV logging starts within 100 m of the nearest MAP intersection and continues until the vehicle has passed it and is more than 100 m away.
 - Attack schedules emit one attack tick in every five-second block with a randomized run phase; the processor checks for a 20% attack split (default tolerance: 5 percentage points).
 - Replay, Sybil, and Impersonation use standalone RSUs; other attacks replace the traffic-light app.
 - Received attack messages are labeled individually; attack intervals are also recorded.
+
+### Processed Data Format
+
+The processor writes one compact JSON array per vehicle, under directories
+organized by scenario, attack class, seed, and condition. Each array entry is a
+10 Hz record containing the vehicle state, onboard camera perception, shared
+peer perception, MAP and SPaT data, received-message metadata, and the label.
+
+Shared perceptions are encoded as positional arrays to avoid repeating long
+vehicle, signal, and lane identifiers in every record. Each scenario run
+contains a `_shared_perception_dictionary.dict` JSON sidecar with the run-scoped
+identifier lists and the perception field order. In each record,
+`shared_perceptions_by_peer` is a list of peers encoded as:
+
+```text
+[vehicle_index, vehicle_position, perceptions]
+```
+
+Each perception is an array whose fields, in order, are:
+
+```text
+[signal_index, lane_index, distance, angle_off_center,
+ signal_red, signal_yellow, signal_green, camera_conf,
+ cur_vis_score, conf_vis_weighted, report_count]
+```
+
+The indices refer to the `vehicles`, `signals`, and `lanes` lists in the
+sidecar. A peer entry represents that peer's latest shared-perception snapshot;
+its `perceptions` list contains the signal/lane reports in that snapshot.
+Consumers must read the sidecar and use the field order above to decode the
+arrays.

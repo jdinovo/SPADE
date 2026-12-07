@@ -19,9 +19,15 @@ ROOT = Path(__file__).resolve().parent
 INTERVAL_NS = 100_000_000
 CAM_MESSAGE_TTL_SECONDS = 2.0
 CAM_MESSAGE_TTL_NS = int(CAM_MESSAGE_TTL_SECONDS * 1_000_000_000)
-SHARED_PERCEPTION_TTL_SECONDS = 2.0
+SHARED_PERCEPTION_TTL_SECONDS = 1.0
 SHARED_PERCEPTION_TTL_NS = int(SHARED_PERCEPTION_TTL_SECONDS * 1_000_000_000)
-PROCESSOR_VERSION = 4
+PROCESSOR_VERSION = 5
+SHARED_PERCEPTION_DICTIONARY = "_shared_perception_dictionary.dict"
+SHARED_PERCEPTION_FIELDS = (
+    "signal_id", "incoming_lane", "distance", "angle_off_center", "signal_red",
+    "signal_yellow", "signal_green", "camera_conf", "cur_vis_score",
+    "conf_vis_weighted", "report_count",
+)
 FEATURES = [
     "vehicle_id", "route_id", "lane_id", "is_parked", "position", "heading",
     "speed", "throttle", "brake", "longitudinal_accel", "slope",
@@ -50,6 +56,67 @@ class RunIdRemapper:
         digest.update(b"\0")
         digest.update(identifier.encode("utf-8"))
         return f"{entity_type}_{digest.hexdigest()}"
+
+
+class SharedPerceptionDictionary:
+    """Encode peer perceptions as [vehicle index, position, perception rows]."""
+
+    def __init__(self) -> None:
+        self.vehicles: list[str] = []
+        self.signals: list[str] = []
+        self.lanes: list[str] = []
+        self.vehicle_indices: dict[str, int] = {}
+        self.signal_indices: dict[str, int] = {}
+        self.lane_indices: dict[str, int] = {}
+
+    @staticmethod
+    def index(
+        value: str, values: list[str], indices: dict[str, int],
+    ) -> int:
+        if value not in indices:
+            indices[value] = len(values)
+            values.append(value)
+        return indices[value]
+
+    def encode(self, peers: list[dict[str, Any]]) -> list[list[Any]]:
+        # Perception rows are [signal, lane, distance, angle, red, yellow, green,
+        # camera confidence, visibility, weighted confidence, report count].
+        return [
+            [
+                self.index(peer["vehicle_id"], self.vehicles, self.vehicle_indices),
+                peer["vehicle_pos"],
+                [
+                    [
+                        self.index(
+                            perception["signal_id"], self.signals, self.signal_indices,
+                        ),
+                        self.index(
+                            perception["incoming_lane"], self.lanes, self.lane_indices,
+                        ),
+                        perception["distance"],
+                        perception["angle_off_center"],
+                        perception["signal_red"],
+                        perception["signal_yellow"],
+                        perception["signal_green"],
+                        perception["camera_conf"],
+                        perception["cur_vis_score"],
+                        perception["conf_vis_weighted"],
+                        perception["report_count"],
+                    ]
+                    for perception in peer["signal_perceptions"]
+                ],
+            ]
+            for peer in peers
+        ]
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "vehicles": self.vehicles,
+            "signals": self.signals,
+            "lanes": self.lanes,
+            "perception_fields": list(SHARED_PERCEPTION_FIELDS),
+        }
 
 
 def position(raw: str, longitude_first: bool = False) -> list[float]:
@@ -245,6 +312,7 @@ def build_record(
     label: str,
     map_snapshot: list[dict[str, Any]],
     identifiers: RunIdRemapper,
+    shared_dictionary: SharedPerceptionDictionary,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "run_id": run_id,
@@ -285,7 +353,7 @@ def build_record(
         "peer_count": peer_count,
         "shared_vehicle_id": peer_ids if peer_count else 0,
         "shared_vehicle_pos": peer_positions if peer_count else 0,
-        "shared_perceptions_by_peer": perceptions_by_peer,
+        "shared_perceptions_by_peer": shared_dictionary.encode(perceptions_by_peer),
     })
 
     for column, field in zip(FEATURES[29:35], (
@@ -323,6 +391,7 @@ def process_scenario(
 
     run_output = output_root.joinpath(*scenario.relative_to(input_root).parent.parts)
     run_output.mkdir(parents=True, exist_ok=True)
+    shared_dictionary = SharedPerceptionDictionary()
     count = 0
     benign_count = 0
     attack_count = 0
@@ -421,6 +490,7 @@ def process_scenario(
             map_snapshot = [map_latest[key] for key in sorted(map_latest)]
             records.append(build_record(
                 run_id, time, current_vehicle, current, label, map_snapshot, identifiers,
+                shared_dictionary,
             ))
             count += 1
             tick += INTERVAL_NS
@@ -429,6 +499,13 @@ def process_scenario(
         with output_file.open("w", encoding="utf-8") as destination:
             json.dump(records, destination, separators=(",", ":"), ensure_ascii=True)
             destination.write("\n")
+    dictionary_file = run_output / SHARED_PERCEPTION_DICTIONARY
+    temporary_dictionary = dictionary_file.with_suffix(".tmp")
+    temporary_dictionary.write_text(
+        json.dumps(shared_dictionary.payload(), separators=(",", ":"), ensure_ascii=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary_dictionary.replace(dictionary_file)
     return count, benign_count, attack_count
 
 
@@ -505,12 +582,18 @@ def existing_scenario_outputs(
             return None
 
         outputs = [run_output / name for name in sorted(expected_outputs)]
+        dictionary_file = run_output / SHARED_PERCEPTION_DICTIONARY
+        if not dictionary_file.is_file():
+            return None
         if any(not path.is_file() for path in outputs):
             return None
         newest_input = max(
             item["mtime_ns"] for item in signature["sources"]
         )
-        if any(path.stat().st_mtime_ns < newest_input for path in outputs):
+        if (
+            dictionary_file.stat().st_mtime_ns < newest_input
+            or any(path.stat().st_mtime_ns < newest_input for path in outputs)
+        ):
             return None
 
         records = benign = attack = 0
@@ -539,6 +622,8 @@ def mark_scenario_complete(
     outputs: list[str] | None = None,
 ) -> None:
     outputs = outputs or sorted(path.name for path in run_output.glob("vehicle_*.json"))
+    if SHARED_PERCEPTION_DICTIONARY not in outputs:
+        outputs.append(SHARED_PERCEPTION_DICTIONARY)
     if not outputs or counts[0] == 0:
         return
     state = {
