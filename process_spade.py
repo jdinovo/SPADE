@@ -21,7 +21,7 @@ CAM_MESSAGE_TTL_SECONDS = 2.0
 CAM_MESSAGE_TTL_NS = int(CAM_MESSAGE_TTL_SECONDS * 1_000_000_000)
 SHARED_PERCEPTION_TTL_SECONDS = 2.0
 SHARED_PERCEPTION_TTL_NS = int(SHARED_PERCEPTION_TTL_SECONDS * 1_000_000_000)
-PROCESSOR_VERSION = 3
+PROCESSOR_VERSION = 4
 FEATURES = [
     "vehicle_id", "route_id", "lane_id", "is_parked", "position", "heading",
     "speed", "throttle", "brake", "longitudinal_accel", "slope",
@@ -29,7 +29,7 @@ FEATURES = [
     "cam_vehicle_awareness", "tl_signal_id", "tl_incoming_lane", "tl_distance",
     "tl_angle_off_center", "tl_signal_red", "tl_signal_yellow", "tl_signal_green",
     "tl_camera_conf", "tl_cur_vis_score", "tl_conf_vis_weighted",
-    "shared_vehicle_id", "shared_vehicle_pos", "shared_signal_perceptions",
+    "shared_vehicle_id", "shared_vehicle_pos", "shared_perceptions_by_peer",
     "map_message_time", "map_intersection_id", "map_lane_id", "map_lane_attributes",
     "map_lane_connections", "map_position", "spat_signal_id", "spat_message_time",
     "spat_signal_state", "spat_max_end_time", "spat_min_end_time",
@@ -184,36 +184,14 @@ def load_vehicle_log(
 
 def shared_features(
     reports: list[dict[str, Any]],
-) -> tuple[list[str], list[list[float]], list[dict[str, Any]], int, list[dict[str, Any]]]:
+) -> tuple[list[str], list[list[float]], int, list[dict[str, Any]]]:
     peers: dict[str, list[float]] = {}
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     grouped_by_peer: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for report in reports:
         peers.setdefault(report["vehicle_id"], report["vehicle_pos"])
-        grouped[(report["signal_id"], report["incoming_lane"])].append(report)
         grouped_by_peer[
             (report["vehicle_id"], report["signal_id"], report["incoming_lane"])
         ].append(report)
-    perceptions = []
-    for (signal_id, lane), rows in sorted(grouped.items()):
-        counts = {
-            "RED": sum(item["signal_red"] for item in rows),
-            "YELLOW": sum(item["signal_yellow"] for item in rows),
-            "GREEN": sum(item["signal_green"] for item in rows),
-        }
-        phase = max(("RED", "YELLOW", "GREEN"), key=lambda item: counts[item])
-
-        def mean(key: str) -> float:
-            return sum(item[key] for item in rows) / len(rows)
-
-        perceptions.append({
-            "signal_id": signal_id, "incoming_lane": lane,
-            "distance": mean("distance"), "angle_off_center": mean("angle_off_center"),
-            "signal_state": phase, "signal_red": int(phase == "RED"),
-            "signal_yellow": int(phase == "YELLOW"), "signal_green": int(phase == "GREEN"),
-            "camera_conf": mean("camera_conf"), "cur_vis_score": mean("cur_vis_score"),
-            "conf_vis_weighted": mean("conf_vis_weighted"), "report_count": len(rows),
-        })
     peer_perceptions: dict[str, dict[str, Any]] = {}
     for (vehicle_id, signal_id, lane), rows in sorted(grouped_by_peer.items()):
         peer = peer_perceptions.setdefault(vehicle_id, {
@@ -245,8 +223,7 @@ def shared_features(
             "report_count": len(rows),
         })
     return (
-        list(peers), list(peers.values()), perceptions, len(peers),
-        list(peer_perceptions.values()),
+        list(peers), list(peers.values()), len(peers), list(peer_perceptions.values()),
     )
 
 
@@ -298,17 +275,16 @@ def build_record(
     if tl:
         row["tl_signal_id"] = identifiers.map("light", tl["signal_id"])
 
-    peer_ids, peer_positions, perceptions, peer_count, perceptions_by_peer = shared_features(
-        current["shared"],
-    )
+    peer_ids, peer_positions, peer_count, perceptions_by_peer = shared_features(current["shared"])
     peer_ids = [identifiers.map("vehicle", peer_id) for peer_id in peer_ids]
-    for perception in perceptions:
-        perception["signal_id"] = identifiers.map("light", perception["signal_id"])
+    for peer in perceptions_by_peer:
+        peer["vehicle_id"] = identifiers.map("vehicle", peer["vehicle_id"])
+        for perception in peer["signal_perceptions"]:
+            perception["signal_id"] = identifiers.map("light", perception["signal_id"])
     row.update({
         "peer_count": peer_count,
         "shared_vehicle_id": peer_ids if peer_count else 0,
         "shared_vehicle_pos": peer_positions if peer_count else 0,
-        "shared_signal_perceptions": perceptions if peer_count else 0,
         "shared_perceptions_by_peer": perceptions_by_peer,
     })
 
