@@ -21,7 +21,7 @@ CAM_MESSAGE_TTL_SECONDS = 2.0
 CAM_MESSAGE_TTL_NS = int(CAM_MESSAGE_TTL_SECONDS * 1_000_000_000)
 SHARED_PERCEPTION_TTL_SECONDS = 1.0
 SHARED_PERCEPTION_TTL_NS = int(SHARED_PERCEPTION_TTL_SECONDS * 1_000_000_000)
-PROCESSOR_VERSION = 5
+PROCESSOR_VERSION = 6
 SHARED_PERCEPTION_DICTIONARY = "_shared_perception_dictionary.dict"
 SHARED_PERCEPTION_FIELDS = (
     "signal_id", "incoming_lane", "distance", "angle_off_center", "signal_red",
@@ -59,7 +59,7 @@ class RunIdRemapper:
 
 
 class SharedPerceptionDictionary:
-    """Encode peer perceptions as [vehicle index, position, perception rows]."""
+    """Encode peer perceptions as [vehicle index, position, perception rows, age]."""
 
     def __init__(self) -> None:
         self.vehicles: list[str] = []
@@ -105,13 +105,14 @@ class SharedPerceptionDictionary:
                     ]
                     for perception in peer["signal_perceptions"]
                 ],
+                peer["age_s"],
             ]
             for peer in peers
         ]
 
     def payload(self) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "vehicles": self.vehicles,
             "signals": self.signals,
             "lanes": self.lanes,
@@ -264,6 +265,7 @@ def shared_features(
         peer = peer_perceptions.setdefault(vehicle_id, {
             "vehicle_id": vehicle_id,
             "vehicle_pos": rows[0]["vehicle_pos"],
+            "age_s": rows[0]["age_s"],
             "signal_perceptions": [],
         })
         counts = {
@@ -480,9 +482,10 @@ def process_scenario(
                 ],
                 "tl": tl_latest,
                 "shared": [
-                    report
+                    {**report, "age_s": (time - snapshot["received_at_ns"]) / 1_000_000_000}
                     for sender in sorted(shared_latest)
-                    for _, report in sorted(shared_latest[sender]["reports"].items())
+                    for snapshot in (shared_latest[sender],)
+                    for _, report in sorted(snapshot["reports"].items())
                 ],
                 "spats": [spat_latest[key] for key in sorted(spat_latest)],
                 "received_messages": tick_messages,

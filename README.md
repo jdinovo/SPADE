@@ -69,7 +69,7 @@ By default, the script reads `data/` and writes per-vehicle JSON files to
 - Vehicle CSV logging starts within 100 m of the nearest MAP intersection and continues until the vehicle has passed it and is more than 100 m away.
 - Attack schedules emit one attack tick in every five-second block with a randomized run phase; the processor checks for a 20% attack split (default tolerance: 5 percentage points).
 - Replay, Sybil, and Impersonation use standalone RSUs; other attacks replace the traffic-light app.
-- Received attack messages are labeled individually; attack intervals are also recorded.
+- The processed record `label` is the active attack from `attack_labels.csv` at that simulation timestamp (timeline ground truth). `received_messages` separately records malicious messages received during the tick. These are different targets: an attack can remain active between message arrivals, and a message can be received on a tick boundary after the schedule changes. Use timeline labels to classify whether an attack is active; use receipt-derived labels only for the distinct task of detecting malicious-message arrivals.
 
 ### Processed Data Format
 
@@ -85,7 +85,7 @@ identifier lists and the perception field order. In each record,
 `shared_perceptions_by_peer` is a list of peers encoded as:
 
 ```text
-[vehicle_index, vehicle_position, perceptions]
+[vehicle_index, vehicle_position, perceptions, age_seconds]
 ```
 
 Each perception is an array whose fields, in order, are:
@@ -99,5 +99,7 @@ Each perception is an array whose fields, in order, are:
 The indices refer to the `vehicles`, `signals`, and `lanes` lists in the
 sidecar. A peer entry represents that peer's latest shared-perception snapshot;
 its `perceptions` list contains the signal/lane reports in that snapshot.
+`age_seconds` is the elapsed time since the snapshot was received by the
+vehicle, bounded by the configured shared-perception freshness limit.
 Consumers must read the sidecar and use the field order above to decode the
 arrays.
