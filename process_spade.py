@@ -9,7 +9,9 @@ import csv
 import hashlib
 import json
 import math
+import re
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -21,8 +23,9 @@ CAM_MESSAGE_TTL_SECONDS = 2.0
 CAM_MESSAGE_TTL_NS = int(CAM_MESSAGE_TTL_SECONDS * 1_000_000_000)
 SHARED_PERCEPTION_TTL_SECONDS = 1.0
 SHARED_PERCEPTION_TTL_NS = int(SHARED_PERCEPTION_TTL_SECONDS * 1_000_000_000)
-PROCESSOR_VERSION = 6
+PROCESSOR_VERSION = 8
 SHARED_PERCEPTION_DICTIONARY = "_shared_perception_dictionary.dict"
+VEHICLE_OUTPUT_PATTERN = re.compile(r"vehicle_[0-9a-f]{32}\.json")
 SHARED_PERCEPTION_FIELDS = (
     "signal_id", "incoming_lane", "distance", "angle_off_center", "signal_red",
     "signal_yellow", "signal_green", "camera_conf", "cur_vis_score",
@@ -189,19 +192,33 @@ def load_vehicle_log(
                 elif kind == "MESSAGE_RECEIVED":
                     if len(row) != 6:
                         raise ValueError("expected 6 fields")
+                    if row[4].lower() not in ("true", "false"):
+                        raise ValueError("invalid malicious flag")
                     events.append((int(row[1]), "MESSAGE", {
                         "message_type": row[2],
                         "message_id": row[3],
                         "is_malicious": row[4].lower() == "true",
                         "attack_type": row[5],
                     }))
+                elif kind == "MESSAGE_CONTENT":
+                    if len(row) != 4 or not row[2]:
+                        raise ValueError("expected message ID and JSON content")
+                    def reject_constant(value: str) -> None:
+                        raise ValueError(f"invalid JSON number {value}")
+                    content = json.loads(row[3], parse_constant=reject_constant)
+                    if not isinstance(content, dict):
+                        raise ValueError("message content must be an object")
+                    events.append((int(row[1]), "CONTENT", {
+                        "message_id": row[2], "content": content,
+                    }))
                 elif kind == "CAM_RECEIVED":
-                    if len(row) != 7:
-                        raise ValueError("expected 7 fields")
+                    if len(row) not in (7, 8):
+                        raise ValueError("expected 7 or 8 fields")
                     events.append((int(row[1]), "CAM", {
                         "vehicle_id": row[2], "message_time": int(row[3]),
                         "position": position(row[4], True), "distance": float(row[5]),
                         "vehicle_awareness": awareness(row[6]),
+                        "_message_id": row[7] if len(row) == 8 else None,
                     }))
                 elif kind == "TL_PERCEPTION":
                     if len(row) != 12:
@@ -218,8 +235,8 @@ def load_vehicle_log(
                         raise ValueError("expected 2 fields")
                     events.append((int(row[1]), "TL_ABSENT", {}))
                 elif kind == "SHARED_TL_PERCEPTION":
-                    if len(row) != 14:
-                        raise ValueError("expected 14 fields")
+                    if len(row) not in (14, 16):
+                        raise ValueError("expected 14 or 16 fields")
                     events.append((int(row[1]), "SHARED", {
                         "vehicle_id": row[2], "vehicle_pos": position(row[3]),
                         "signal_id": row[4], "incoming_lane": row[5],
@@ -227,22 +244,27 @@ def load_vehicle_log(
                         "signal_red": int(row[8]), "signal_yellow": int(row[9]),
                         "signal_green": int(row[10]), "camera_conf": float(row[11]),
                         "cur_vis_score": float(row[12]), "conf_vis_weighted": float(row[13]),
+                        "message_time": int(row[14]) if len(row) == 16 else None,
+                        "_message_id": row[15] if len(row) == 16 else None,
                     }))
                 elif kind == "SPAT_RECEIVED":
-                    if len(row) != 7:
-                        raise ValueError("expected 7 fields")
+                    if len(row) not in (7, 9):
+                        raise ValueError("expected 7 or 9 fields")
                     events.append((int(row[1]), "SPAT", {
                         "signal_id": row[2], "message_time": int(row[3]),
                         "signal_state": row[4], "max_end_time": int(row[5]),
                         "min_end_time": int(row[6]),
+                        "_intersection_id": row[7] if len(row) == 9 else None,
+                        "_message_id": row[8] if len(row) == 9 else None,
                     }))
                 elif kind == "MAP_LANE_RECEIVED":
-                    if len(row) != 8:
-                        raise ValueError("expected 8 fields")
+                    if len(row) not in (8, 9):
+                        raise ValueError("expected 8 or 9 fields")
                     events.append((int(row[1]), "MAP", {
                         "message_time": int(row[2]), "intersection_id": row[3],
                         "lane_id": row[4], "lane_attributes": row[5],
                         "lane_connections": row[6], "position": position(row[7]),
+                        "_message_id": row[8] if len(row) == 9 else None,
                     }))
             except (IndexError, ValueError) as error:
                 raise ValueError(f"{path}:{line}: invalid {kind} row: {error}") from error
@@ -306,6 +328,291 @@ def remap_lane_connections(raw: str, identifiers: RunIdRemapper) -> str:
     return ";".join(connections)
 
 
+def remap_message_content(
+    content: dict[str, Any], identifiers: RunIdRemapper,
+) -> tuple[dict[str, Any], set[tuple[str, str]]]:
+    """Validate the logged content shape and pseudonymize its claimed IDs."""
+    senders: set[tuple[str, str]] = set()
+
+    def fields(value: Any, keys: set[str]) -> dict[str, Any]:
+        if not isinstance(value, dict) or set(value) != keys:
+            raise ValueError(f"invalid complete message content fields; expected {sorted(keys)}")
+        return value
+
+    def items(value: Any) -> list[Any]:
+        if not isinstance(value, list):
+            raise ValueError("expected content array")
+        return value
+
+    def remap(obj: dict[str, Any], key: str, kind: str) -> str | None:
+        value = obj[key]
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"invalid {key} in message content")
+        obj[key] = identifiers.map(kind, value)
+        return obj[key]
+
+    kind = content.get("type")
+    if kind == "CoopPercepMessage":
+        fields(content, {"type", "message_time", "vehicle_id", "latitude", "longitude", "perceptions"})
+        sender = remap(content, "vehicle_id", "vehicle")
+        if sender is not None:
+            senders.add(("vehicle", sender))
+        for item in items(content["perceptions"]):
+            fields(item, {"time", "signal_id", "pos_x", "pos_y", "signal_state", "incoming_lane",
+                          "distance", "angle_off_center", "one_hot_state", "camera_conf",
+                          "cur_vis_score", "conf_vis_weighted", "position"})
+            one_hot = item["one_hot_state"]
+            if one_hot is not None and (
+                not isinstance(one_hot, list) or any(type(value) is not int for value in one_hot)
+            ):
+                raise ValueError("invalid perception one-hot state")
+            remap(item, "signal_id", "light")
+    elif kind == "FullSpatm":
+        fields(content, {"type", "message_time", "intersections"})
+        for intersection in items(content["intersections"]):
+            fields(intersection, {"intersection_id", "status", "movements"})
+            sender = remap(intersection, "intersection_id", "rsu")
+            if sender is not None:
+                senders.add(("intersection", sender))
+            for movement in items(intersection["movements"]):
+                fields(movement, {"signal_id", "signal_state", "timing"})
+                remap(movement, "signal_id", "light")
+                if movement["timing"] is not None:
+                    fields(movement["timing"], {"start_time", "min_end_time", "max_end_time",
+                                                "likely_time", "confidence", "next_time"})
+    elif kind == "MapDataMessage":
+        fields(content, {"type", "message_time", "intersections"})
+        for intersection in items(content["intersections"]):
+            fields(intersection, {"intersection_id", "reference_position", "lanes"})
+            sender = remap(intersection, "intersection_id", "rsu")
+            if sender is not None:
+                senders.add(("intersection", sender))
+            for lane in items(intersection["lanes"]):
+                fields(lane, {"map_key", "lane_id", "attributes", "connections"})
+                if lane["attributes"] is not None:
+                    fields(lane["attributes"], {"directional_use", "shared_with", "lane_type"})
+                for connection in items(lane["connections"]):
+                    fields(connection, {"connecting_lane", "signal_id"})
+                    remap(connection, "signal_id", "light")
+    elif kind == "Cam":
+        fields(content, {"type", "message_time", "unit_id", "position", "user_tag_base64", "awareness"})
+        awareness = content["awareness"]
+        awareness_type = awareness.get("type") if isinstance(awareness, dict) else None
+        sender_kind = "vehicle" if awareness_type == "vehicle" else "unit"
+        sender = remap(content, "unit_id", sender_kind)
+        if sender is not None:
+            senders.add((sender_kind, sender))
+        if awareness is not None:
+            if awareness_type == "vehicle":
+                fields(awareness, {"type", "vehicle_class", "length", "width", "heading", "speed",
+                                   "lane_index", "longitudinal_acceleration", "direction"})
+            elif awareness_type == "rsu":
+                fields(awareness, {"type", "rsu_type"})
+            elif awareness_type == "traffic_light":
+                fields(awareness, {"type", "rsu_type", "traffic_light_group"})
+                group = awareness["traffic_light_group"]
+                if group is not None:
+                    fields(group, {"group_id", "traffic_lights", "programs"})
+                    remap(group, "group_id", "rsu")
+                    for light in items(group["traffic_lights"]):
+                        fields(light, {"index", "incoming_lane", "outgoing_lane", "position", "current_state"})
+                    for program in items(group["programs"]):
+                        fields(program, {"map_key", "program_id", "current_phase_index", "phases"})
+                        for phase in items(program["phases"]):
+                            fields(phase, {"index", "configured_duration", "remaining_duration", "states"})
+            else:
+                raise ValueError("unsupported CAM awareness content")
+    else:
+        raise ValueError(f"unsupported complete message type {kind!r}")
+    return content, senders
+
+
+def message_event_stream(
+    events: list[tuple[int, str, dict[str, Any]]], identifiers: RunIdRemapper,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep predictive event data separate from simulator-only targets."""
+    message_types = {"CAM": "Cam", "SHARED": "CoopPercepMessage",
+                     "SPAT": "FullSpatm", "MAP": "MapDataMessage"}
+    features: list[dict[str, Any]] = []
+    targets: list[dict[str, Any]] = []
+    pending: int | None = None
+    latest_tl: dict[str, Any] | None = None
+    comparisons: list[list[bool]] = []
+    sender_sets: list[set[tuple[str, str]]] = []
+    for timestamp, kind, value in events:
+        if kind == "TL":
+            latest_tl = value
+            pending = None
+            continue
+        if kind == "TL_ABSENT":
+            latest_tl = None
+            pending = None
+            continue
+        if kind == "MESSAGE":
+            message_type = value["message_type"]
+            if message_type not in message_types.values():
+                message_type = "UNKNOWN"
+            features.append({
+                "receive_time_ns": timestamp, "message_type": message_type,
+                "message_id": value["message_id"], "claimed_sender": None,
+                "payload": [], "payload_format": "logged_rows", "association": "message_only",
+            })
+            targets.append({
+                "received_malicious": value["is_malicious"],
+                "received_attack_type": label_name(value["attack_type"]),
+                "sent_malicious": None, "sent_attack_type": None,
+                "receiver_observed_disagreement": None,
+            })
+            comparisons.append([])
+            sender_sets.append(set())
+            pending = len(features) - 1
+            continue
+        if kind == "CONTENT":
+            if (pending is None or features[pending]["message_id"] != value["message_id"]
+                    or features[pending]["receive_time_ns"] != timestamp
+                    or features[pending]["message_type"] != value["content"].get("type")
+                    or features[pending]["payload_format"] != "logged_rows"
+                    or features[pending]["payload"]):
+                raise ValueError(f"unmatched or duplicate complete message content at {timestamp}")
+            content, senders = remap_message_content(value["content"], identifiers)
+            features[pending]["payload"] = [content]
+            features[pending]["payload_format"] = "full_content_v1"
+            features[pending]["association"] = "explicit_message_id"
+            sender_sets[pending].update(senders)
+            if len(senders) == 1:
+                sender_kind, sender_id = next(iter(senders))
+                features[pending]["claimed_sender"] = {"kind": sender_kind, "id": sender_id}
+            if latest_tl:
+                phases = {(1, 0, 0): "RED", (0, 1, 0): "YELLOW", (0, 0, 1): "GREEN"}
+                observed = phases.get((latest_tl["signal_red"], latest_tl["signal_yellow"],
+                                       latest_tl["signal_green"]))
+                signal_id = identifiers.map("light", latest_tl["signal_id"])
+                if content["type"] == "FullSpatm":
+                    reported = ((movement["signal_id"], movement["signal_state"])
+                                for intersection in content["intersections"]
+                                for movement in intersection["movements"])
+                elif content["type"] == "CoopPercepMessage":
+                    reported = ((item["signal_id"], phases.get(tuple(item["one_hot_state"]))
+                                 if isinstance(item["one_hot_state"], list) else None)
+                                for item in content["perceptions"])
+                else:
+                    reported = ()
+                for reported_id, claimed in reported:
+                    if observed and reported_id == signal_id and claimed in phases.values():
+                        comparisons[pending].append(observed != claimed)
+                        targets[pending]["receiver_observed_disagreement"] = any(comparisons[pending])
+            continue
+        if kind not in message_types:
+            pending = None
+            continue
+        message_id = value.get("_message_id")
+        if message_id is not None:
+            if (not message_id or pending is None
+                    or features[pending]["message_id"] != message_id
+                    or features[pending]["receive_time_ns"] != timestamp
+                    or features[pending]["message_type"] != message_types[kind]):
+                raise ValueError(f"unmatched explicit {kind} payload at {timestamp}")
+            target_index = pending
+            features[target_index]["association"] = "explicit_message_id"
+        else:
+            features.append({
+                "receive_time_ns": timestamp, "message_type": message_types[kind],
+                "message_id": None, "claimed_sender": None, "payload": [],
+                "payload_format": "logged_rows", "association": "legacy_unassociated_payload",
+            })
+            targets.append({
+                "received_malicious": None, "received_attack_type": None,
+                "sent_malicious": None, "sent_attack_type": None,
+                "receiver_observed_disagreement": None,
+            })
+            comparisons.append([])
+            sender_sets.append(set())
+            target_index = len(features) - 1
+            pending = None
+
+        payload = {key: item for key, item in value.items() if not key.startswith("_")}
+        sender = None
+        if kind in ("CAM", "SHARED"):
+            sender = {"kind": "vehicle", "id": identifiers.map("vehicle", value["vehicle_id"])}
+            payload["vehicle_id"] = sender["id"]
+        if kind == "MAP":
+            sender = {"kind": "intersection",
+                      "id": identifiers.map("rsu", value["intersection_id"])}
+            payload["intersection_id"] = sender["id"]
+            payload["lane_connections"] = remap_lane_connections(value["lane_connections"], identifiers)
+        if kind == "SPAT" and value.get("_intersection_id"):
+            sender = {"kind": "intersection",
+                      "id": identifiers.map("rsu", value["_intersection_id"])}
+            payload["intersection_id"] = sender["id"]
+        if kind in ("SHARED", "SPAT"):
+            payload["signal_id"] = identifiers.map("light", value["signal_id"])
+            if latest_tl and latest_tl["signal_id"] == value["signal_id"]:
+                one_hot = (latest_tl["signal_red"], latest_tl["signal_yellow"],
+                           latest_tl["signal_green"])
+                phases = {(1, 0, 0): "RED", (0, 1, 0): "YELLOW", (0, 0, 1): "GREEN"}
+                observed = phases.get(one_hot)
+                claimed = (value["signal_state"] if kind == "SPAT" else
+                           phases.get((value["signal_red"], value["signal_yellow"],
+                                       value["signal_green"])))
+                if observed and claimed in phases.values():
+                    comparisons[target_index].append(observed != claimed)
+                    targets[target_index]["receiver_observed_disagreement"] = any(
+                        comparisons[target_index])
+        if sender is not None:
+            sender_sets[target_index].add((sender["kind"], sender["id"]))
+            if len(sender_sets[target_index]) == 1:
+                features[target_index]["claimed_sender"] = sender
+            elif kind in ("MAP", "SPAT"):
+                features[target_index]["claimed_sender"] = None
+            else:
+                raise ValueError(f"conflicting claimed senders at {timestamp}")
+        if features[target_index]["payload_format"] == "logged_rows":
+            features[target_index]["payload"].append(payload)
+    return features, targets
+
+
+def load_sent_attacks(path: Path) -> list[dict[str, Any]] | None:
+    if not path.exists():
+        return None
+    result = []
+    with path.open(newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        expected = {"message_id", "send_sim_time_ns", "attack_type", "attack_status"}
+        if not reader.fieldnames or not expected <= set(reader.fieldnames):
+            raise ValueError(f"{path}: invalid sent attack log header")
+        for line, row in enumerate(reader, 2):
+            try:
+                if not row["message_id"] or row["attack_status"] != "SEND_API_RETURNED":
+                    raise ValueError("invalid sent attack record")
+                result.append({"message_id": row["message_id"],
+                               "send_time_ns": int(row["send_sim_time_ns"]),
+                               "attack_type": label_name(row["attack_type"]),
+                               "status": row["attack_status"]})
+            except (TypeError, ValueError, KeyError) as error:
+                raise ValueError(f"{path}:{line}: invalid sent attack record") from error
+    return result
+
+
+def build_event_tail(
+    run_id: str, vehicle_id: str, messages: list[dict[str, Any]],
+    targets: list[dict[str, Any]], sent_attacks: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    if not messages:
+        return None
+    return {
+        "run_id": run_id,
+        "record_schema_version": PROCESSOR_VERSION,
+        "record_kind": "event_tail",
+        "simulation_time_ns": messages[-1]["receive_time_ns"],
+        "vehicle_id": vehicle_id,
+        "label": None,
+        "message_events": messages,
+        "targets": {"message_targets": targets, "sent_attacks": sent_attacks},
+    }
+
+
 def build_record(
     run_id: str,
     timestamp: int,
@@ -319,9 +626,9 @@ def build_record(
     row: dict[str, Any] = {
         "run_id": run_id,
         "record_schema_version": PROCESSOR_VERSION,
+        "record_kind": "snapshot",
         "simulation_time_ns": timestamp,
         "label": label,
-        "received_messages": current["received_messages"],
         **{key: value for key, value in vehicle.items() if key != "time"},
     }
     row["vehicle_id"] = identifiers.map("vehicle", vehicle["vehicle_id"])
@@ -393,6 +700,9 @@ def process_scenario(
 
     run_output = output_root.joinpath(*scenario.relative_to(input_root).parent.parts)
     run_output.mkdir(parents=True, exist_ok=True)
+    sent_attacks = load_sent_attacks(scenario / "attack_messages.csv")
+    if sent_attacks is not None:
+        sent_attacks.sort(key=lambda sent: sent["send_time_ns"])
     shared_dictionary = SharedPerceptionDictionary()
     count = 0
     benign_count = 0
@@ -424,6 +734,9 @@ def process_scenario(
         last_tick = vehicle_times[-1]
         current_vehicle = vehicles[vehicle_times[0]]
         records: list[dict[str, Any]] = []
+        message_events, message_targets = message_event_stream(events, identifiers)
+        message_index = 0
+        sent_index = 0
 
         while tick <= last_tick:
             tick_messages = []
@@ -491,14 +804,44 @@ def process_scenario(
                 "received_messages": tick_messages,
             }
             map_snapshot = [map_latest[key] for key in sorted(map_latest)]
-            records.append(build_record(
+            record = build_record(
                 run_id, time, current_vehicle, current, label, map_snapshot, identifiers,
                 shared_dictionary,
-            ))
+            )
+            arrival_start = message_index
+            while (message_index < len(message_events)
+                   and message_events[message_index]["receive_time_ns"] <= tick):
+                message_index += 1
+            record["message_events"] = message_events[arrival_start:message_index]
+            sent_start = sent_index
+            if sent_attacks is not None:
+                while (sent_index < len(sent_attacks)
+                       and sent_attacks[sent_index]["send_time_ns"] <= tick):
+                    sent_index += 1
+            record["targets"] = {
+                "message_targets": message_targets[arrival_start:message_index],
+                "sent_attacks": (sent_attacks[sent_start:sent_index]
+                                 if sent_attacks is not None else None),
+            }
+            records.append(record)
             count += 1
             tick += INTERVAL_NS
 
         output_file = run_output / f"{identifiers.map('vehicle', vehicle_id)}.json"
+        if message_index < len(message_events):
+            tail_time = message_events[-1]["receive_time_ns"]
+            sent_start = sent_index
+            if sent_attacks is not None:
+                while (sent_index < len(sent_attacks)
+                       and sent_attacks[sent_index]["send_time_ns"] <= tail_time):
+                    sent_index += 1
+            tail = build_event_tail(
+                run_id, identifiers.map("vehicle", vehicle_id), message_events[message_index:],
+                message_targets[message_index:],
+                sent_attacks[sent_start:sent_index] if sent_attacks is not None else None,
+            )
+            if tail is not None:
+                records.append(tail)
         with output_file.open("w", encoding="utf-8") as destination:
             json.dump(records, destination, separators=(",", ":"), ensure_ascii=True)
             destination.write("\n")
@@ -512,136 +855,75 @@ def process_scenario(
     return count, benign_count, attack_count
 
 
-def scenario_signature(
-    scenario: Path,
-    cam_message_ttl_ns: int,
-    shared_perception_ttl_ns: int = SHARED_PERCEPTION_TTL_NS,
-) -> dict[str, Any]:
-    sources = [scenario / "attack_labels.csv", *sorted(scenario.glob("*_veh_output.csv"))]
-    return {
-        "processor_version": PROCESSOR_VERSION,
-        "cam_message_ttl_ns": cam_message_ttl_ns,
-        "shared_perception_ttl_ns": shared_perception_ttl_ns,
-        "sources": [
-            {
-                "name": path.name,
-                "size": path.stat().st_size,
-                "mtime_ns": path.stat().st_mtime_ns,
-            }
-            for path in sources
-        ],
-    }
-
-
-def completed_scenario(
-    run_output: Path, signature: dict[str, Any],
-) -> tuple[int, int, int] | None:
-    marker = run_output / ".process_spade.json"
+def has_processor_metadata(directory: Path) -> bool:
+    dictionary = directory / SHARED_PERCEPTION_DICTIONARY
     try:
-        state = json.loads(marker.read_text(encoding="utf-8"))
-        counts = state["counts"]
-        outputs = state["outputs"]
-        if state["signature"] != signature or not outputs:
-            return None
-        if not all((run_output / name).is_file() for name in outputs):
-            return None
-        return counts["records"], counts["benign"], counts["attack"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-
-
-def existing_scenario_outputs(
-    scenario: Path,
-    input_root: Path,
-    run_output: Path,
-    signature: dict[str, Any],
-) -> tuple[int, int, int] | None:
-    marker = run_output / ".process_spade.json"
-    if not marker.is_file():
-        return None
+        value = json.loads(dictionary.read_text(encoding="utf-8"))
+        if (isinstance(value, dict) and value.get("schema_version") == 2
+                and all(isinstance(value.get(key), list)
+                        for key in ("vehicles", "signals", "lanes", "perception_fields"))):
+            return True
+    except (OSError, ValueError):
+        pass
     try:
-        previous_signature = json.loads(
-            marker.read_text(encoding="utf-8"),
-        )["signature"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if previous_signature != signature:
-        return None
+        value = json.loads((directory / ".process_spade.json").read_text(encoding="utf-8"))
+        return (isinstance(value, dict) and isinstance(value.get("signature"), dict)
+                and isinstance(value.get("counts"), dict) and isinstance(value.get("outputs"), list))
+    except (OSError, ValueError):
+        return False
 
-    identifiers = RunIdRemapper(scenario.relative_to(input_root).parent.as_posix())
-    expected_outputs: set[str] = set()
-    try:
-        for log in sorted(scenario.glob("*_veh_output.csv")):
-            with log.open(newline="", encoding="utf-8-sig") as source:
-                for line, row in enumerate(csv.reader(source), 1):
-                    if row and row[0] == "VEHICLE_DATA":
-                        if len(row) != 13:
-                            return None
-                        vehicle_id = row[2]
-                        expected_outputs.add(
-                            f"{identifiers.map('vehicle', vehicle_id)}.json"
-                        )
-        if not expected_outputs:
-            return None
 
-        outputs = [run_output / name for name in sorted(expected_outputs)]
-        dictionary_file = run_output / SHARED_PERCEPTION_DICTIONARY
-        if not dictionary_file.is_file():
-            return None
-        if any(not path.is_file() for path in outputs):
-            return None
-        newest_input = max(
-            item["mtime_ns"] for item in signature["sources"]
-        )
-        if (
-            dictionary_file.stat().st_mtime_ns < newest_input
-            or any(path.stat().st_mtime_ns < newest_input for path in outputs)
+def replace_scenario_outputs(staged: Path, run_output: Path) -> None:
+    """Replace processor-owned outputs while leaving other files untouched."""
+    run_output.mkdir(parents=True, exist_ok=True)
+    staged_names = {path.name for path in staged.iterdir() if path.is_file()}
+    reserved = [path for path in run_output.iterdir()
+                if path.is_file() and (VEHICLE_OUTPUT_PATTERN.fullmatch(path.name)
+                                       or path.name == SHARED_PERCEPTION_DICTIONARY)]
+    if reserved and not has_processor_metadata(run_output):
+        raise ValueError(f"ambiguous existing processor filenames in {run_output}; move them before rerunning")
+    (staged / SHARED_PERCEPTION_DICTIONARY).replace(run_output / SHARED_PERCEPTION_DICTIONARY)
+    for path in staged.iterdir():
+        if path.is_file():
+            path.replace(run_output / path.name)
+    for path in run_output.iterdir():
+        if VEHICLE_OUTPUT_PATTERN.fullmatch(path.name) and path.name not in staged_names and path.is_file():
+            path.unlink()
+    (run_output / ".process_spade.json").unlink(missing_ok=True)
+
+
+def remove_orphaned_outputs(output: Path, current_runs: set[Path]) -> None:
+    """Remove processor-owned files for runs absent from the current input."""
+    candidates: dict[Path, list[Path]] = defaultdict(list)
+    for path in output.rglob("*"):
+        if path.parent not in current_runs and path.is_file() and (
+            VEHICLE_OUTPUT_PATTERN.fullmatch(path.name)
+            or path.name in (SHARED_PERCEPTION_DICTIONARY, ".process_spade.json")
         ):
-            return None
-
-        records = benign = attack = 0
-        for path in outputs:
-            with path.open(encoding="utf-8") as source:
-                vehicle_records = json.load(source)
-            if not isinstance(vehicle_records, list) or not vehicle_records:
-                return None
-            for record in vehicle_records:
-                if not isinstance(record, dict) or "label" not in record:
-                    return None
-                records += 1
-                if record["label"] == "BENIGN":
-                    benign += 1
-                else:
-                    attack += 1
-        return records, benign, attack
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
+            candidates[path.parent].append(path)
+    for directory, paths in candidates.items():
+        if any(VEHICLE_OUTPUT_PATTERN.fullmatch(path.name) for path in paths) \
+                and not has_processor_metadata(directory):
+            raise ValueError(f"ambiguous existing processor filenames in {directory}; move them before rerunning")
+    for directory, paths in candidates.items():
+        if has_processor_metadata(directory):
+            for path in paths:
+                path.unlink()
 
 
-def mark_scenario_complete(
-    run_output: Path,
-    signature: dict[str, Any],
-    counts: tuple[int, int, int],
-    outputs: list[str] | None = None,
-) -> None:
-    outputs = outputs or sorted(path.name for path in run_output.glob("vehicle_*.json"))
-    if SHARED_PERCEPTION_DICTIONARY not in outputs:
-        outputs.append(SHARED_PERCEPTION_DICTIONARY)
-    if not outputs or counts[0] == 0:
-        return
-    state = {
-        "signature": signature,
-        "counts": {
-            "records": counts[0],
-            "benign": counts[1],
-            "attack": counts[2],
-        },
-        "outputs": outputs,
-    }
-    marker = run_output / ".process_spade.json"
-    temporary_marker = marker.with_suffix(".json.tmp")
-    temporary_marker.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    temporary_marker.replace(marker)
+def label_diagnostic(
+    is_benign_run: bool, written: int, attack: int,
+    expected_share: float | None, tolerance: float,
+) -> str | None:
+    if written == 0:
+        return "no snapshot records"
+    if is_benign_run:
+        return "BENIGN run contains active attack labels" if attack else None
+    if attack == 0:
+        return "attack run has no active attack labels in observed snapshots"
+    if expected_share is not None and abs(attack / written - expected_share) > tolerance:
+        return f"expected attack share {expected_share:.1%} +/- {tolerance:.1%}"
+    return None
 
 
 def main() -> int:
@@ -653,12 +935,16 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=ROOT / "processed" / "spade_records",
                         help="output directory for per-run, per-vehicle JSON files")
     parser.add_argument(
+        "--expected-attack-share", type=float, default=None, metavar="FRACTION",
+        help="optionally check attack runs against this expected active-label share",
+    )
+    parser.add_argument(
         "--split-tolerance", type=float, default=0.05, metavar="FRACTION",
-        help="allowed deviation from 20%% attack records in attack runs (default: 0.05)",
+        help="allowed deviation from --expected-attack-share (default: 0.05)",
     )
     parser.add_argument(
         "--strict-split", action="store_true",
-        help="return a failure status if any run is outside the split tolerance",
+        help="fail on label diagnostics, including an optional expected-share check",
     )
     parser.add_argument(
         "--message-ttl-seconds", "--cam-message-ttl-seconds",
@@ -683,12 +969,17 @@ def main() -> int:
         path.parent
         for path in input_root.rglob("attack_labels.csv")
         if path.parent.name == "csv"
+        and "_stale" not in path.relative_to(input_root).parts
         and any(path.parent.glob("veh_*_veh_output.csv"))
     )
     if not scenarios:
         parser.error(f"no attack_labels.csv files found under {input_root}")
-    if not math.isfinite(args.split_tolerance) or not 0 <= args.split_tolerance < 0.2:
-        parser.error("--split-tolerance must be a finite value in [0, 0.2)")
+    if not math.isfinite(args.split_tolerance) or not 0 <= args.split_tolerance <= 1:
+        parser.error("--split-tolerance must be a finite value in [0, 1]")
+    if args.expected_attack_share is not None and (
+        not math.isfinite(args.expected_attack_share) or not 0 <= args.expected_attack_share <= 1
+    ):
+        parser.error("--expected-attack-share must be a finite value in [0, 1]")
     if not math.isfinite(args.cam_message_ttl_seconds) or args.cam_message_ttl_seconds < 0:
         parser.error("--message-ttl-seconds must be a finite non-negative value")
     if (
@@ -696,64 +987,56 @@ def main() -> int:
         or args.shared_perception_ttl_seconds < 0
     ):
         parser.error("--shared-perception-ttl-seconds must be a finite non-negative value")
-    if output == input_root or input_root in output.parents:
-        parser.error("output directory must be outside the input directory")
+    if output == input_root or input_root in output.parents or output in input_root.parents:
+        parser.error("input and output directories must not overlap")
     if output.exists() and not output.is_dir():
         parser.error(f"output path is not a directory: {output}")
     output.mkdir(parents=True, exist_ok=True)
 
     total = 0
     split_failures = 0
+    current_runs: set[Path] = set()
     cam_message_ttl_ns = int(args.cam_message_ttl_seconds * 1_000_000_000)
     shared_perception_ttl_ns = int(args.shared_perception_ttl_seconds * 1_000_000_000)
     try:
         for scenario in scenarios:
             run_output = output.joinpath(*scenario.relative_to(input_root).parent.parts)
-            signature = scenario_signature(
-                scenario, cam_message_ttl_ns, shared_perception_ttl_ns,
-            )
-            cached_counts = completed_scenario(run_output, signature)
-            if cached_counts is None:
-                cached_counts = existing_scenario_outputs(
-                    scenario, input_root, run_output, signature,
-                )
-                if cached_counts is not None:
-                    mark_scenario_complete(run_output, signature, cached_counts)
-            if cached_counts is None:
+            current_runs.add(run_output)
+            candidate = output
+            for part in run_output.relative_to(output).parts:
+                candidate = candidate / part
+                if candidate.is_symlink():
+                    raise ValueError(f"refusing to write through output symlink {candidate}")
+            with tempfile.TemporaryDirectory(prefix=".spade-processing-", dir=output) as temporary:
+                temporary_root = Path(temporary)
                 written, benign, attack = process_scenario(
-                    scenario, input_root, output, cam_message_ttl_ns,
+                    scenario, input_root, temporary_root, cam_message_ttl_ns,
                     shared_perception_ttl_ns,
                 )
-                mark_scenario_complete(
-                    run_output, signature, (written, benign, attack),
-                )
-            else:
-                written, benign, attack = cached_counts
-                print(f"{scenario}: already processed; skipping", file=sys.stderr)
+                staged = temporary_root.joinpath(*scenario.relative_to(input_root).parent.parts)
+                replace_scenario_outputs(staged, run_output)
             total += written
             attack_share = attack / written if written else 0.0
             is_benign_run = scenario.parent.parent.parent.name.upper() == "BENIGN"
-            if is_benign_run:
-                in_range = written > 0 and attack == 0
-            else:
-                in_range = written > 0 and abs(attack_share - 0.2) <= args.split_tolerance
+            diagnostic = label_diagnostic(
+                is_benign_run, written, attack,
+                args.expected_attack_share, args.split_tolerance,
+            )
             print(
                 f"{scenario}: {written} records; benign={benign}, attack={attack} "
                 f"({attack_share:.1%} attack)",
                 file=sys.stderr,
             )
-            if not in_range:
+            if diagnostic:
                 split_failures += 1
-                expected = "0% attack for BENIGN runs" if is_benign_run else (
-                    f"20% +/- {args.split_tolerance:.0%} attack"
-                )
-                print(f"warning: expected {expected}; observed {attack_share:.1%}", file=sys.stderr)
+                print(f"warning: {diagnostic}; observed {attack_share:.1%}", file=sys.stderr)
+        remove_orphaned_outputs(output, current_runs)
     except (OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     print(f"Wrote {total} records to {output}", file=sys.stderr)
     if args.strict_split and split_failures:
-        print(f"error: {split_failures} scenario(s) failed the label-split check", file=sys.stderr)
+        print(f"error: {split_failures} scenario(s) failed label diagnostics", file=sys.stderr)
         return 1
     return 0
 

@@ -5,16 +5,17 @@
 # Run from the repo root (the directory containing the scenario folders).
 #
 # Scenario folders are discovered automatically. Folders ending in "-test"
-# use TEST_SEEDS; all other scenario folders use SEEDS.
+# use held-out seeds by default; SPADE_SEED_MODE=cross crosses both seed
+# groups with all scenario folders.
 #
-# Usage:  ./run_spade.sh                 # build the jar, then run everything (skips completed runs)
+# Usage:  ./run_spade.sh                 # build the jar, then regenerate every run
 #         DRY_RUN=1 ./run_spade.sh       # generate configs to a temp file, print plan, run nothing
-#         ./run_spade.sh test            # run every scenario/class once at low density and first seed
+#         ./run_spade.sh test            # low density, first seed of each applicable group
 #         ./run_spade.sh density-test [scenario] # compare all densities across scenarios or one selected scenario
 #         python3 prepare_route_schedules.py   # precompute scenario route schedules
 #         ./run_spade.sh build           # compile application/ and copy the jar into every <scenario>/application/
 #         SKIP_BUILD=1 ./run_spade.sh    # run without rebuilding the jar first
-#         ./run_spade.sh clean           # restore configs, delete all .orig files and meta files
+#         ./run_spade.sh clean           # restore configs and delete .orig files
 
 set -uo pipefail
 
@@ -25,16 +26,20 @@ MOSAIC="${MOSAIC:-../eclipse-mosaic-25.2/mosaic.sh}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 MVN_DIR="application"
-STATE_DIR=".run_state"
-LOG_DIR="spade_mosaic_logs"
+STATE_DIR="${SPADE_STATE_DIR:-.run_state}"
+if [[ ! "$STATE_DIR" =~ ^[a-zA-Z0-9._-]+$ || "$STATE_DIR" == "." || "$STATE_DIR" == ".." ]]; then
+  echo "ERROR: SPADE_STATE_DIR must be a single directory name" >&2
+  exit 1
+fi
 DATA_DIR="data"
 declare -A ARRIVAL_WINDOWS=( [low]=30 [medium]=30 [high]=30 )
 LOGGING_RADIUS_M=100
 ESTIMATED_SPEED_MPS=13.9
 SIMULATION_CLEARANCE_SECONDS=180
-OUTPUT_DATA_DIR="$DATA_DIR"
+BASE_OUTPUT_DATA_DIR="${SPADE_DATA_DIR:-$DATA_DIR}"
+OUTPUT_DATA_DIR="$BASE_OUTPUT_DATA_DIR"
 if [[ "$MODE" == "density-test" ]]; then
-  OUTPUT_DATA_DIR="$DATA_DIR/density-test"
+  OUTPUT_DATA_DIR="$OUTPUT_DATA_DIR/density-test"
 fi
 
 SCENARIOS=()
@@ -61,8 +66,29 @@ if [[ "$MODE" == "density-test" ]]; then
 fi
 python3 "$REPO_ROOT/prepare_route_schedules.py" --check "${SCENARIOS[@]}" || exit 1
 
-SEEDS=(956060311 441439018 326601683 950894839) # training/validation scenarios
-TEST_SEEDS=(561603393)                # "-test" scenarios (seed unseen in training)
+SEED_MODE="${SPADE_SEED_MODE:-legacy}"
+if [[ "$SEED_MODE" != "legacy" && "$SEED_MODE" != "cross" ]]; then
+  echo "ERROR: SPADE_SEED_MODE must be legacy or cross" >&2
+  exit 1
+fi
+if [[ "$SEED_MODE" == "cross" && -z "${SPADE_HOLDOUT_SEEDS:-}" ]]; then
+  echo "ERROR: cross mode requires explicitly selected fresh SPADE_HOLDOUT_SEEDS" >&2
+  exit 1
+fi
+read -r -a SEEDS <<< "${SPADE_DEVELOPMENT_SEEDS:-956060311 441439018 326601683 950894839}"
+read -r -a TEST_SEEDS <<< "${SPADE_HOLDOUT_SEEDS:-561603393}"
+declare -A seen_seeds=()
+for seed in "${SEEDS[@]}" "${TEST_SEEDS[@]}"; do
+  if [[ ! "$seed" =~ ^(0|[1-9][0-9]*)$ || -n "${seen_seeds[$seed]:-}" ]]; then
+    echo "ERROR: seed groups must contain distinct non-negative integer seeds without leading zeros" >&2
+    exit 1
+  fi
+  seen_seeds[$seed]=1
+done
+if [[ ${#SEEDS[@]} -eq 0 || ${#TEST_SEEDS[@]} -eq 0 ]]; then
+  echo "ERROR: both seed groups must be nonempty" >&2
+  exit 1
+fi
 VISIBILITIES=(0.95 0.6 0.1)
 DENSITIES=(low medium high)
 declare -A VIS_LABEL=( [0.95]=high [0.6]=medium [0.1]=low )
@@ -113,17 +139,11 @@ remove_orig() {
   done
 }
 
-# Delete files created only to run this script.
-remove_meta() {
-  rm -rf "$REPO_ROOT/$STATE_DIR" "$REPO_ROOT/$LOG_DIR"
-}
-
-# "clean" command: restore, then remove .orig and meta files, then exit.
+# "clean" command: restore, then remove .orig files.
 if [[ "$MODE" == "clean" ]]; then
   restore_configs
   remove_orig
-  remove_meta
-  echo "Cleaned: configs restored, .orig files and meta files removed."
+  echo "Cleaned: configs restored and .orig files removed; run state and logs retained."
   exit 0
 fi
 
@@ -175,16 +195,31 @@ MOSAIC_BIN="./$(basename "$MOSAIC")"
 
 LOG_SOURCES=("$MOSAIC_DIR/logs" "$REPO_ROOT/logs")
 
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$DATA_DIR"
+mkdir -p "$STATE_DIR" "$OUTPUT_DATA_DIR"
+OUTPUT_DATA_DIR="$(cd "$OUTPUT_DATA_DIR" && pwd -P)" || exit 1
+BASE_OUTPUT_DATA_DIR="$(cd "$BASE_OUTPUT_DATA_DIR" && pwd -P)" || exit 1
+if [[ "$BASE_OUTPUT_DATA_DIR" == "/" ]]; then
+  echo "ERROR: SPADE_DATA_DIR must not be the filesystem root" >&2
+  exit 1
+fi
+BACKUP_DIR="${BASE_OUTPUT_DATA_DIR}.previous"
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "Dry run: skipping jar build."
+elif [[ "$SKIP_BUILD" == "1" ]]; then
+  echo "WARNING: SKIP_BUILD=1 uses existing application jars; verify they match the current source."
 elif [[ "$SKIP_BUILD" != "1" ]]; then
   build_jar || exit 1          # fail before any config is modified
 fi
 
 seeds_for() {
-  if [[ "$1" == *-test ]]; then echo "${TEST_SEEDS[@]}"; else echo "${SEEDS[@]}"; fi
+  if [[ "$SEED_MODE" == "cross" ]]; then
+    echo "${SEEDS[@]} ${TEST_SEEDS[@]}"
+  elif [[ "$1" == *-test ]]; then
+    echo "${TEST_SEEDS[@]}"
+  else
+    echo "${SEEDS[@]}"
+  fi
 }
 
 # If a previous run crashed before restoring, put things back first so the
@@ -201,15 +236,12 @@ for s in "${SCENARIOS[@]}"; do
   [[ -f "$scenario_path/mapping/routes.txt" ]] || { echo "ERROR: $scenario_path/mapping/routes.txt missing"; exit 1; }
 done
 
-FINISHED=0
 on_exit() {
   echo "Restoring original configs and re-enabling visualization..."
   restore_configs
   remove_orig
   if [[ "$DRY_RUN" == "1" ]]; then
-    rm -f "$REPO_ROOT/$STATE_DIR/dryrun_mapping.json"     # dry run: don't touch resume markers
-  elif [[ "$FINISHED" == "1" && ${#failed[@]} -eq 0 && ${#empty[@]} -eq 0 ]]; then
-    remove_meta                                           # clean, complete batch only
+    rm -f "$REPO_ROOT/$STATE_DIR/dryrun_mapping.json"
   fi
 }
 failed=(); empty=()
@@ -251,15 +283,6 @@ move_file() {
   mv -f "$f" "$dest/$rel"
 }
 
-# Remove all contents while preserving each MOSAIC log root directory.
-clear_mosaic_logs() {
-  local src
-  for src in "${LOG_SOURCES[@]}"; do
-    [[ -d "$src" ]] || continue
-    find "$src" -mindepth 1 -delete || return 1
-  done
-}
-
 # Move the current run's MOSAIC logs out of the shared log roots.
 capture_mosaic_logs() {
   local destination="$1" index src entry
@@ -272,6 +295,29 @@ capture_mosaic_logs() {
     while IFS= read -r -d '' entry; do
       mv -- "$entry" "$destination/${labels[$index]}/" || return 1
     done < <(find "$src" -mindepth 1 -maxdepth 1 -print0)
+  done
+}
+
+preserve_existing() {
+  local source="$1" tag="$2" backup
+  [[ -e "$source" || -L "$source" ]] || return 0
+  mkdir -p "$BACKUP_DIR" || return 1
+  backup="$(mktemp -d "$BACKUP_DIR/${tag}.XXXXXXXX")" || return 1
+  mv -- "$source" "$backup/$(basename "$source")" || return 1
+  echo "  preserved previous $source -> $backup" >&2
+}
+
+preserve_prior_logs() {
+  local tag="$1" src backup
+  for src in "${LOG_SOURCES[@]}"; do
+    [[ -d "$src" ]] || continue
+    if [[ -n "$(find "$src" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+      mkdir -p "$BACKUP_DIR" || return 1
+      backup="$(mktemp -d "$BACKUP_DIR/${tag}-prior-logs.XXXXXXXX")" || return 1
+      capture_mosaic_logs "$backup" || return 1
+      echo "  preserved prior MOSAIC logs -> $backup" >&2
+      return 0
+    fi
   done
 }
 
@@ -324,25 +370,15 @@ for scen in "${SCENARIOS[@]}"; do
           low_calibration_dir="$OUTPUT_DATA_DIR/$scen/$label/$seed/low-den_${vlabel}-vis"
           echo "[$n/$total] $tag"
 
-          if [[ -f "$STATE_DIR/$tag.done" ]]; then
-            if [[ "$dens" == "low" && "$DRY_RUN" != "1" ]] \
-                && ! python3 "$REPO_ROOT/run_spade_helpers.py" validate-vehicle-logs "$dest/csv"; then
-              echo "  completed low-density run has no usable vehicle logs; rerunning"
-              rm -f "$STATE_DIR/$tag.done"
-            else
-              echo "  already done, skipping"
-              continue
-            fi
-          fi
-
           if [[ "$DRY_RUN" == "1" ]]; then
-            summary=$(python3 "$REPO_ROOT/run_spade_helpers.py" generate-mapping "$scenario_path" "${CLASSES[$label]}" "$vis" "$dens" "$STATE_DIR/dryrun_mapping.json" "$arrival_window" "$LOGGING_RADIUS_M" "$ESTIMATED_SPEED_MPS" "$SIMULATION_CLEARANCE_SECONDS" "$calibration_dir" "$low_calibration_dir") \
+            summary=$(python3 "$REPO_ROOT/run_spade_helpers.py" generate-mapping "$scenario_path" "${CLASSES[$label]}" "$vis" "$dens" "$STATE_DIR/dryrun_mapping.json" "$arrival_window" "$LOGGING_RADIUS_M" "$ESTIMATED_SPEED_MPS" "$SIMULATION_CLEARANCE_SECONDS" "$calibration_dir" "$low_calibration_dir" --placement-seed "$seed") \
               || { echo "  GENERATION FAILED"; echo "$summary"; exit 1; }
             echo "  would run: $summary (visibility $vis) -> $dest"
             continue
           fi
 
-          summary=$(python3 "$REPO_ROOT/run_spade_helpers.py" generate-mapping "$scenario_path" "${CLASSES[$label]}" "$vis" "$dens" "$scenario_path/mapping/mapping_config.json" "$arrival_window" "$LOGGING_RADIUS_M" "$ESTIMATED_SPEED_MPS" "$SIMULATION_CLEARANCE_SECONDS" "$calibration_dir" "$low_calibration_dir") \
+          preserve_existing "$dest" "$tag" || exit 1
+          summary=$(python3 "$REPO_ROOT/run_spade_helpers.py" generate-mapping "$scenario_path" "${CLASSES[$label]}" "$vis" "$dens" "$scenario_path/mapping/mapping_config.json" "$arrival_window" "$LOGGING_RADIUS_M" "$ESTIMATED_SPEED_MPS" "$SIMULATION_CLEARANCE_SECONDS" "$calibration_dir" "$low_calibration_dir" --placement-seed "$seed") \
             || { echo "$summary"; exit 1; }
           run_duration="${summary##*duration=}"
           run_duration="${run_duration%%s*}"
@@ -355,22 +391,33 @@ for scen in "${SCENARIOS[@]}"; do
           echo "  $summary (visibility $vis)"
 
           stale="$scenario_path/application/logs_${seed}"
-          if [[ -d "$stale" ]]; then
-            echo "  WARNING: stale $stale found, moving to $DATA_DIR/_stale/"
-            mkdir -p "$DATA_DIR/_stale/$tag"
-            mv "$stale" "$DATA_DIR/_stale/$tag/"
-          fi
-          rm -rf "$dest/csv"
-          rm -rf "$dest/unselected_vehicle_logs"
-          rm -f "$dest/record_balance.json"
+          preserve_existing "$stale" "$tag-stale" || exit 1
+          mkdir -p "$dest" || exit 1
+          git -C "$REPO_ROOT" rev-parse HEAD > "$dest/generator_revision.txt" || exit 1
+          git -C "$REPO_ROOT" status --porcelain=v1 --untracked-files=normal > "$dest/generator_status.txt" || exit 1
+          git -C "$REPO_ROOT" --no-pager diff --binary HEAD -- application run_spade.sh run_spade_helpers.py prepare_route_schedules.py scenarios > "$dest/generator_changes.patch" || exit 1
+          git -C "$REPO_ROOT" ls-files --others --exclude-standard -z -- 'application/src/main/**/*.java' > "$dest/generator_untracked_sources.list0" || exit 1
+          while IFS= read -r -d '' source_file; do
+            mkdir -p "$dest/generator_untracked/$(dirname "$source_file")" || exit 1
+            cp "$REPO_ROOT/$source_file" "$dest/generator_untracked/$source_file" || exit 1
+          done < "$dest/generator_untracked_sources.list0"
+          cp "$scenario_path/scenario_config.json" "$dest/scenario_config.used.json" || exit 1
+          cp "$scenario_path/application/application_config.json" "$dest/application_config.used.json" || exit 1
+          for jar in "$scenario_path"/application/*.jar; do
+            [[ -f "$jar" ]] || continue
+            sha256sum "$jar" >> "$dest/generator_jars.sha256" || exit 1
+          done
+          printf 'seed=%s\nscenario=%s\nclass=%s\nvisibility=%s\ndensity=%s\nplacement_seed=%s\nseed_mode=%s\ndevelopment_seeds=%s\nholdout_seeds=%s\n' \
+            "$seed" "$scen" "$label" "$vis" "$dens" "$seed" "$SEED_MODE" \
+            "${SEEDS[*]}" "${TEST_SEEDS[*]}" > "$dest/generator_parameters.txt" || exit 1
 
-          if ! clear_mosaic_logs; then
-            echo "  ERROR: could not clear MOSAIC logs before run" >&2
+          if ! preserve_prior_logs "$tag"; then
+            echo "  ERROR: could not preserve prior MOSAIC logs before run" >&2
             exit 1
           fi
 
           ( cd "$MOSAIC_DIR" && "$MOSAIC_BIN" -c "$scenario_path/scenario_config.json" ) \
-            > "$LOG_DIR/$tag.log" 2>&1
+            > "$dest/console.log" 2>&1
           rc=$?
 
           pending_logs="$dest/mosaic_logs/attempt_${tag}_$(date +%s%N)"
@@ -380,13 +427,12 @@ for scen in "${SCENARIOS[@]}"; do
           fi
 
           moved=$(collect_outputs "$scenario_path" "$seed" "$dest")
-          cp "$LOG_DIR/$tag.log" "$dest/console.log"
           cp "$scenario_path/mapping/mapping_config.json" "$dest/mapping_config.used.json"
 
           if [[ $rc -ne 0 ]]; then
             preserve_mosaic_logs "$pending_logs" || \
               echo "  ERROR: could not preserve MOSAIC logs in $dest" >&2
-            echo "  FAILED rc=$rc (partial output in $dest, console in $LOG_DIR/$tag.log)"
+            echo "  FAILED rc=$rc (partial output and console in $dest)"
             failed+=("$tag")
           elif [[ "$moved" -eq 0 ]]; then
             preserve_mosaic_logs "$pending_logs" || \
@@ -415,8 +461,6 @@ for scen in "${SCENARIOS[@]}"; do
             fi
             [[ "$dens" == "low" ]] && echo "  $vehicle_summary"
             echo "  collected $moved file(s) -> $dest"
-            touch "$STATE_DIR/$tag.done"
-            rm -rf "$pending_logs"
           fi
         done
       done
@@ -424,11 +468,13 @@ for scen in "${SCENARIOS[@]}"; do
   done
 done
 
-FINISHED=1
 echo "Finished. ${#failed[@]} failed, ${#empty[@]} produced no collectable output."
 printf '  failed: %s\n' "${failed[@]}"
 printf '  empty:  %s\n' "${empty[@]}"
 if [[ "$MODE" == "density-test" && ${#failed[@]} -eq 0 && ${#empty[@]} -eq 0 ]]; then
   echo "Density test outputs: $OUTPUT_DATA_DIR/<scenario>/BENIGN/"
   echo "Process for record totals: python3 process_spade.py --input $OUTPUT_DATA_DIR --output processed/density-test_records"
+fi
+if [[ ${#failed[@]} -gt 0 || ${#empty[@]} -gt 0 ]]; then
+  exit 1
 fi

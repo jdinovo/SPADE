@@ -25,6 +25,7 @@ import org.example.cpm.CoopPercepData;
 import org.example.cpm.CoopPercepMessage;
 import org.example.intersection.*;
 import org.example.spat.IntersectionMovement;
+import org.example.spat.IntersectionState;
 import org.example.spat.enums.TrafficLightState;
 import org.example.spat.FullSpatContent;
 import org.example.spat.FullSpatm;
@@ -401,9 +402,15 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                         messageId,
                         messageAttack != null,
                         messageAttack != null ? messageAttack : "BENIGN"));
+                var content = MessageContent.from(msg);
+                if (content != null) {
+                    String json = content.toString().replace("\"", "\"\"");
+                    logWriter.write(String.format("MESSAGE_CONTENT,%d,%s,\"%s\"%n",
+                            getOs().getSimulationTime(), messageId, json));
+                }
                 logWriter.flush();
             } catch (IOException e) {
-                getLog().error("Failed writing received-message label", e);
+                throw new IllegalStateException("Failed writing received-message data", e);
             }
         }
         if (msg instanceof CoopPercepMessage cpm) {
@@ -425,9 +432,10 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                         tl.getConfVisWeighted()
                 );
 //            }
-                if (shouldLogVehicleData()) {
+                if (shouldLogVehicleData() && tl.getOneHotState() != null
+                        && tl.getOneHotState().length >= 3) {
                     try {
-                        logWriter.write(String.format("SHARED_TL_PERCEPTION,%d,%s,%s,%s,%s,%f,%f,%d,%d,%d,%f,%f,%f%n",
+                        logWriter.write(String.format("SHARED_TL_PERCEPTION,%d,%s,%s,%s,%s,%f,%f,%d,%d,%d,%f,%f,%f,%d,%s%n",
                                 getOs().getSimulationTime(),
                                 content.getSourceVehicle(),
                                 content.getLatitude() + ":" + content.getLongitude(),
@@ -440,7 +448,9 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                                 tl.getOneHotState()[2],
                                 tl.getCameraConf(),
                                 tl.getCurVisScore(),
-                                tl.getConfVisWeighted()));
+                                tl.getConfVisWeighted(),
+                                content.getTimeStamp(),
+                                messageId));
                         logWriter.flush();
                     } catch (IOException e) {
                         getLog().error("Failed writing Perception log entry", e);
@@ -451,7 +461,7 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
             FullSpatContent content = spatm.getContent();
             // get vehicle data to determine light to compare to perception
             GenericLane currentIntersectionLane = null;
-            if(!intersectionGeometries.isEmpty()) {
+            if(!intersectionGeometries.isEmpty() && !content.getIntersectionStateList().isEmpty()) {
                 VehicleData veh = getOs().getVehicleData();
                 assert veh != null;
                 IntersectionGeometry curGeom = intersectionGeometries.get(content.getIntersectionStateList().getFirst().getId());
@@ -462,36 +472,40 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
             }
             GenericLane finalCurrentIntersectionLane = currentIntersectionLane;
             // ------------
-            content.getIntersectionStateList().getFirst().getMovementList().forEach(movementState -> {
-                getLog().info("Received SPaT from {} at t={} state={} remaining={}",
-                        movementState.getSignalId(), content.getTime(),
-                        movementState.getState(), movementState.getTime().getMinEndTime());
+            for (IntersectionState intersectionState : content.getIntersectionStateList()) {
+                for (IntersectionMovement movementState : intersectionState.getMovementList()) {
+                    getLog().info("Received SPaT from {} at t={} state={}",
+                            movementState.getSignalId(), content.getTime(),
+                            movementState.getState());
 
-                if (shouldLogVehicleData()) {
-                    try {
-                        logWriter.write(String.format("SPAT_RECEIVED,%d,%s,%d,%s,%s,%s%n",
-                                getOs().getSimulationTime(),
-                                movementState.getSignalId(),
-                                content.getTime(),
-                                movementState.getState(),
-                                movementState.getTime().getMaxEndTime(),
-                                movementState.getTime().getMinEndTime()));
-                        logWriter.flush();
-                    } catch (IOException e) {
-                        getLog().error("Failed writing SPAT log entry", e);
+                    if (shouldLogVehicleData() && movementState.getTime() != null) {
+                        try {
+                            logWriter.write(String.format("SPAT_RECEIVED,%d,%s,%d,%s,%s,%s,%s,%s%n",
+                                    getOs().getSimulationTime(),
+                                    movementState.getSignalId(),
+                                    content.getTime(),
+                                    movementState.getState(),
+                                    movementState.getTime().getMaxEndTime(),
+                                    movementState.getTime().getMinEndTime(),
+                                    intersectionState.getId(),
+                                    messageId));
+                            logWriter.flush();
+                        } catch (IOException e) {
+                            getLog().error("Failed writing SPAT log entry", e);
+                        }
+                    }
+
+                    if (finalCurrentIntersectionLane != null && lastPerception != null
+                            && !finalCurrentIntersectionLane.getConnectsTo().isEmpty()) {
+                        // compare to just first light for now since we have no way of determining what lane the vehicle wishes to go into
+                        String lightId = finalCurrentIntersectionLane.getConnectsTo().getFirst().getSignalId();
+                        if (Objects.equals(movementState.getSignalId(), lightId)) {
+                            getLog().info("PERCEPTION V2X COMPARISON - Perception identified signal {}, SPaT dictated signal {}, match={}",
+                                    lastPerception.getSignalState(), movementState.getState(), lastPerception.getSignalState() == movementState.getState());
+                        }
                     }
                 }
-
-                if (finalCurrentIntersectionLane != null && lastPerception != null) {
-                    // compare to just first light for now since we have no way of determining what lane the vehicle wishes to go into
-                    String lightId = finalCurrentIntersectionLane.getConnectsTo().getFirst().getSignalId();
-                    if (Objects.equals(movementState.getSignalId(), lightId)) {
-                        getLog().info("PERCEPTION V2X COMPARISON - Perception identified signal {}, SPaT dictated signal {}, match={}",
-                                lastPerception.getSignalState(), movementState.getState(), lastPerception.getSignalState() == movementState.getState());
-                    }
-                }
-
-            });
+            }
 
             // handle driving based on current spat
             reactToSpat(content);
@@ -503,10 +517,9 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                     camMsg.getPosition(), camMsg.getPosition().distanceTo(getOs().getPosition()),
                     camMsg.getAwarenessData());
 
-            if (shouldLogVehicleData()) {
+            if (shouldLogVehicleData() && camMsg.getAwarenessData() instanceof VehicleAwarenessData ad) {
                 try {
-                    VehicleAwarenessData ad = (VehicleAwarenessData) camMsg.getAwarenessData();
-                    logWriter.write(String.format("CAM_RECEIVED,%d,%s,%s,%s,%f,%s%n",
+                    logWriter.write(String.format("CAM_RECEIVED,%d,%s,%s,%s,%f,%s,%s%n",
                             getOs().getSimulationTime(),
                             camMsg.getUnitID(),
                             camMsg.getGenerationTime(),
@@ -514,7 +527,8 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                             camMsg.getPosition().distanceTo(getOs().getPosition()),
                             ad.getVehicleClass() + ":" + ad.getLength() + ":" + ad.getWidth() + ":" +
                                     ad.getHeading() + ":" + ad.getSpeed() + ":" + ad.getLaneIndex() + ":" +
-                                    ad.getLongitudinalAcceleration()
+                                    ad.getLongitudinalAcceleration(),
+                            messageId
                     ));
                     logWriter.flush();
                 } catch (IOException e) {
@@ -541,14 +555,15 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
                                 }
                                 laneConnections.append(c.toString());
                             }
-                            logWriter.write(String.format("MAP_LANE_RECEIVED,%d,%d,%s,%s,%s,%s,%s%n",
+                            logWriter.write(String.format("MAP_LANE_RECEIVED,%d,%d,%s,%s,%s,%s,%s,%s%n",
                                     getOs().getSimulationTime(),
                                     content.getTimeStamp(),
                                     geometry.getId(),
                                     l.getLaneId(),
                                     l.getLaneAttributes(),
                                     laneConnections.toString(),
-                                    geometry.getRefPoint().getLatitude() + ":" + geometry.getRefPoint().getLongitude()));
+                                    geometry.getRefPoint().getLatitude() + ":" + geometry.getRefPoint().getLongitude(),
+                                    messageId));
                             logWriter.flush();
                         } catch (IOException e) {
                             getLog().error("Failed writing MAP log entry", e);
@@ -738,7 +753,10 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
             return;
         }
 
-        if (intersectionGeometries.isEmpty()) return;
+        if (intersectionGeometries.isEmpty() || content.getIntersectionStateList().isEmpty()
+                || !intersectionGeometries.containsKey(content.getIntersectionStateList().getFirst().getId())) {
+            return;
+        }
 
         Set<String> approachEdges = intersectionGeometries.get(content.getIntersectionStateList().getFirst().getId()).getLaneSet().keySet();
         if (approachEdges.isEmpty()) {
@@ -815,6 +833,7 @@ public class VehicleApp extends AbstractApplication<VehicleOperatingSystem>
             return;
         }
         // compare to just first light for now since we have no way of determining what lane the vehicle wishes to go into
+        if (currentIntersectionLane.getConnectsTo().isEmpty()) return;
         String lightId = currentIntersectionLane.getConnectsTo().getFirst().getSignalId();
 
         // get the current light that we are in the lane for

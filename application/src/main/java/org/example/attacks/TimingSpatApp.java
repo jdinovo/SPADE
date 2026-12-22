@@ -52,6 +52,8 @@ public class TimingSpatApp extends RsuAttackApp {
         FullSpatm message = new FullSpatm(routing, content);
         AttackLogger.getInstance().markMessageMalicious(String.valueOf(message.getId()), "TIMING");
         getOs().getAdHocModule().sendV2xMessage(message);
+        AttackLogger.getInstance().logAttackMessageSent(
+                String.valueOf(message.getId()), currentTime, "TIMING");
     }
 
     @Override

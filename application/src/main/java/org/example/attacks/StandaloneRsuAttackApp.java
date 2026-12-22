@@ -13,8 +13,9 @@ import org.example.CsvOutputDirectory;
 public abstract class StandaloneRsuAttackApp extends AbstractApplication<RoadSideUnitOperatingSystem>
         implements CommunicationApplication {
 
-    private static final long ATTACK_INTERVAL_NS = org.eclipse.mosaic.rti.TIME.SECOND;
-    private static final int BLOCK_SIZE = 5;
+    private static final long ATTACK_INTERVAL_NS = 100 * org.eclipse.mosaic.rti.TIME.MILLI_SECOND;
+    private static final RsuAttackApp.Scheduler.ScheduleProfile SCHEDULE =
+            new RsuAttackApp.Scheduler.ScheduleProfile(0, 50, 1, 4, 4, 16);
 
     private RsuAttackApp.Scheduler scheduler;
     private boolean attackInProgress;
@@ -28,8 +29,8 @@ public abstract class StandaloneRsuAttackApp extends AbstractApplication<RoadSid
         getOs().getAdHocModule().enable();
         AttackLogger.getInstance().init(CsvOutputDirectory.forConfiguration(
                 getOs().getConfigurationPath().toPath()));
-        scheduler = new RsuAttackApp.Scheduler(this, ATTACK_INTERVAL_NS, BLOCK_SIZE,
-                -1, -1, this::onScheduledTick, getRandom());
+        scheduler = new RsuAttackApp.Scheduler(this, ATTACK_INTERVAL_NS, 1,
+                -1, -1, this::onScheduledTick, getRandom(), SCHEDULE);
         scheduler.start();
     }
 

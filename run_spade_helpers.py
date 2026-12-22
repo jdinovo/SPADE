@@ -151,6 +151,9 @@ def generate_mapping(args: argparse.Namespace) -> None:
         offset_x, offset_y = map(float, location.get("netOffset", "0,0").split(","))
         easting = float(junction.get("x")) - offset_x
         northing = float(junction.get("y")) - offset_y
+        placement = random.Random(args.placement_seed)
+        easting += placement.uniform(-20.0, 20.0)
+        northing += placement.uniform(-20.0, 20.0)
         try:
             from pyproj import Transformer
         except ImportError as error:
@@ -326,6 +329,7 @@ def main() -> int:
     mapping.add_argument("clearance", type=float)
     mapping.add_argument("calibration_dir")
     mapping.add_argument("low_calibration_dir")
+    mapping.add_argument("--placement-seed", type=int, default=0)
     mapping.set_defaults(handler=generate_mapping)
 
     balancing = commands.add_parser("balance-vehicle-logs")

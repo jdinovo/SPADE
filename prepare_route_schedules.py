@@ -42,6 +42,7 @@ def source_info(scenario: Path) -> dict[str, str]:
         "routes_sha256": file_hash(routes_file),
         "database": database_path.name,
         "database_sha256": file_hash(database_path),
+        "generator_sha256": file_hash(Path(__file__).resolve()),
     }
 
 
