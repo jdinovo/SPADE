@@ -98,6 +98,10 @@ SPaT Attack Detection and Evaluation dataset
 
 ---
 
+## Intersection Geolocation
+
+![Training and Validation Intersections](map_area.png)
+
 ## Scenario Configurations
 
 <table align="center">

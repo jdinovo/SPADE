@@ -5,7 +5,8 @@
   "sources": {
     "routes_sha256": "1d0e8b54d84649a4f1964f4d5fc9661e37bc989f48388af133ff054c887a9de3",
     "database": "4lanepxo-test.db",
-    "database_sha256": "c3182de43c55c6adfb7a7f6ce6b7a974cd137437fae53656288eb34e01af0620"
+    "database_sha256": "c3182de43c55c6adfb7a7f6ce6b7a974cd137437fae53656288eb34e01af0620",
+    "generator_sha256": "e36c079e08686783ccfaf8e2354e1c6e20a7e3f48663663c855549a9a152d3ee"
   },
   "route_distances_m": {
     "100": 273.4682995491154,

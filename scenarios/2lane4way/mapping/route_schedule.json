@@ -5,7 +5,8 @@
   "sources": {
     "routes_sha256": "ddd44e6df26ac87e762f7b1a869092dac633d9795390efc02a33467fb495cfc5",
     "database": "2lane4way.db",
-    "database_sha256": "482271b5f46fb05936f54d40c949678e1abef132f7f724250698f42fcbc6f25a"
+    "database_sha256": "482271b5f46fb05936f54d40c949678e1abef132f7f724250698f42fcbc6f25a",
+    "generator_sha256": "e36c079e08686783ccfaf8e2354e1c6e20a7e3f48663663c855549a9a152d3ee"
   },
   "route_distances_m": {
     "1": 84.86181936767677,

@@ -5,7 +5,8 @@
   "sources": {
     "routes_sha256": "e37109c53e7eb52462b9428a184bd2d9aed20953c8a96bff9f220f0f952ca7b1",
     "database": "2lane3way-test.db",
-    "database_sha256": "5b236ad1dfe59ad632700902a8897e21cf3eaeaa7b150fffc9a096fc1f5afbed"
+    "database_sha256": "5b236ad1dfe59ad632700902a8897e21cf3eaeaa7b150fffc9a096fc1f5afbed",
+    "generator_sha256": "e36c079e08686783ccfaf8e2354e1c6e20a7e3f48663663c855549a9a152d3ee"
   },
   "route_distances_m": {
     "1028": 1377.4772295103326,
