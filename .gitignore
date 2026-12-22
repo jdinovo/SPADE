@@ -6,3 +6,4 @@ spade_mosaic_logs/*
 *.orig
 *.jar
 processed/*
+__pycache__/
