@@ -15,6 +15,7 @@ public final class AttackLogger {
     private static final AttackLogger INSTANCE = new AttackLogger();
 
     private BufferedWriter writer;
+    private BufferedWriter sentMessageWriter;
     private final Set<String> activeAttacks = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Map<String, String> maliciousMessages = new ConcurrentHashMap<>();
 
@@ -31,12 +32,15 @@ public final class AttackLogger {
     public synchronized void init(Path outputDirectory) {
         if (writer != null) return; // already initialized, e.g. by another unit's onStartup
         Path csvPath = outputDirectory.resolve("attack_labels.csv").normalize();
-        if (!csvPath.startsWith(outputDirectory)) {
+        Path sentMessagePath = outputDirectory.resolve("attack_messages.csv").normalize();
+        if (!csvPath.startsWith(outputDirectory) || !sentMessagePath.startsWith(outputDirectory)) {
             throw new IllegalArgumentException("Attack CSV path must remain inside " + outputDirectory);
         }
         try {
             writer = new BufferedWriter(new FileWriter(csvPath.toFile()));
             writer.write("simTimeNs,activeAttacks\n");
+            sentMessageWriter = new BufferedWriter(new FileWriter(sentMessagePath.toFile()));
+            sentMessageWriter.write("message_id,send_sim_time_ns,attack_type,attack_status\n");
             logTransition(0);
         } catch (IOException e) {
             throw new RuntimeException("Could not open attack log CSV at " + csvPath, e);
@@ -56,13 +60,27 @@ public final class AttackLogger {
     }
 
     public void startAttack(String attackType, long simTimeNs) {
-        activeAttacks.add(attackType);
-        logTransition(simTimeNs);
+        if (activeAttacks.add(attackType)) {
+            logTransition(simTimeNs);
+        }
     }
 
     public void stopAttack(String attackType, long simTimeNs) {
-        activeAttacks.remove(attackType);
-        logTransition(simTimeNs);
+        if (activeAttacks.remove(attackType)) {
+            logTransition(simTimeNs);
+        }
+    }
+
+    public synchronized void logAttackMessageSent(String messageId, long simTimeNs, String attackType) {
+        if (sentMessageWriter == null) {
+            throw new IllegalStateException("AttackLogger must be initialized before logging sent messages");
+        }
+        try {
+            sentMessageWriter.write(messageId + "," + simTimeNs + "," + attackType + ",SEND_API_RETURNED\n");
+            sentMessageWriter.flush();
+        } catch (IOException e) {
+            throw new RuntimeException("Failed writing sent attack message row", e);
+        }
     }
 
     public synchronized void tick(long simTimeNs) {
@@ -85,7 +103,8 @@ public final class AttackLogger {
 
     public synchronized void close() {
         try {
-            writer.close();
+            if (writer != null) writer.close();
+            if (sentMessageWriter != null) sentMessageWriter.close();
         } catch (IOException ignored) { }
     }
 }

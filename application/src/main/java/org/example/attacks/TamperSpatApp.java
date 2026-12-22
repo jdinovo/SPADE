@@ -66,6 +66,8 @@ public class TamperSpatApp extends RsuAttackApp {
         FullSpatm message = new FullSpatm(routing, content);
         AttackLogger.getInstance().markMessageMalicious(String.valueOf(message.getId()), "TAMPER");
         getOs().getAdHocModule().sendV2xMessage(message);
+        AttackLogger.getInstance().logAttackMessageSent(
+                String.valueOf(message.getId()), currentTime, "TAMPER");
     }
 
     @Override

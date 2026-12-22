@@ -28,6 +28,7 @@ public class RsuSpatApp extends AbstractApplication<TrafficLightOperatingSystem>
     private BufferedWriter logWriter;
 
     protected List<IntersectionGeometry> geometryList;
+    private final List<FullSpatContent> recentSpat = new ArrayList<>();
 
     @Override
     public void onStartup () {
@@ -108,18 +109,26 @@ public class RsuSpatApp extends AbstractApplication<TrafficLightOperatingSystem>
     }
 
     protected void broadcastSpatMessage() {
-        FullSpatContent content = createSpatContent();
-        MessageRouting routing = getOs().getAdHocModule().createMessageRouting()
-                .broadcast()
-                .geographical(new GeoCircle(getOs().getPosition(), 300))
-                .singlehop()
-                .build();
-
-        FullSpatm message = new FullSpatm(routing, content);
-
-        // Send
-        getOs().getAdHocModule().sendV2xMessage(message);
-        onSpatMessageSent(message);
+        FullSpatContent current = createSpatContent();
+        double choice = getRandom().nextDouble();
+        if (choice >= 0.05) {
+            FullSpatContent content = current;
+            if (choice < 0.10 && !recentSpat.isEmpty()) {
+                content = recentSpat.get(getRandom().nextInt(0, recentSpat.size()));
+            }
+            MessageRouting routing = getOs().getAdHocModule().createMessageRouting()
+                    .broadcast()
+                    .geographical(new GeoCircle(getOs().getPosition(), 300))
+                    .singlehop()
+                    .build();
+            FullSpatm message = new FullSpatm(routing, content);
+            getOs().getAdHocModule().sendV2xMessage(message);
+            onSpatMessageSent(message);
+        }
+        recentSpat.add(current);
+        if (recentSpat.size() > 40) {
+            recentSpat.remove(0);
+        }
 
         if (isAutoSchedulingEnabled()) {
             getOs().getEventManager().addEvent(new Event(

@@ -13,9 +13,9 @@ public abstract class RsuAttackApp extends RsuSpatApp {
 
     // Interval between attack scheduling (uses SPAT send interval by default)
     public static final long ATTACK_INTERVAL = SPAT_SEND_INTERVAL;
-    // Randomize the attack phase once per run, then keep one attack tick per block.
-    public static final double ATTACK_PROBABILITY = 0.2;
-    public static final int BLOCK_SIZE = (int) Math.round(1.0 / ATTACK_PROBABILITY); // 5
+    private static final int BLOCK_SIZE = 5;
+    private static final Scheduler.ScheduleProfile SCHEDULE =
+            new Scheduler.ScheduleProfile(0, 50, 1, 4, 4, 16);
 
     /**
      * Optional inclusive attack window, expressed in scheduler ticks.
@@ -46,7 +46,7 @@ public abstract class RsuAttackApp extends RsuSpatApp {
                 getOs().getSimulationTime() + MAP_SEND_INTERVAL, this, "MAP"
         ));
         scheduler = new Scheduler(this, ATTACK_INTERVAL, BLOCK_SIZE,
-                getAttackStartTick(), getAttackEndTick(), this::onScheduledTick, getRandom());
+                getAttackStartTick(), getAttackEndTick(), this::onScheduledTick, getRandom(), SCHEDULE);
         scheduler.start();
     }
 
@@ -120,7 +120,7 @@ public abstract class RsuAttackApp extends RsuSpatApp {
     protected void startAttackSchedule() {
         if (scheduler == null) {
             scheduler = new Scheduler(this, ATTACK_INTERVAL, BLOCK_SIZE,
-                    getAttackStartTick(), getAttackEndTick(), this::onScheduledTick, getRandom());
+                    getAttackStartTick(), getAttackEndTick(), this::onScheduledTick, getRandom(), SCHEDULE);
         }
         scheduler.start();
     }
@@ -150,10 +150,12 @@ public abstract class RsuAttackApp extends RsuSpatApp {
         private final long attackEndTick;
         private final Consumer<Boolean> tickHandler;
         private final RandomNumberGenerator random;
+        private final ScheduleProfile profile;
 
         private long tickNumber = 0;
-        private int currentTickInBlock = 0;
-        private int attackIndexInBlock = 0;
+        private int initialDelayTicks;
+        private int remainingAttackTicks;
+        private int remainingCooldownTicks;
         private Event scheduledEvent;
         private boolean running = false;
 
@@ -164,6 +166,18 @@ public abstract class RsuAttackApp extends RsuSpatApp {
                          long attackEndTick,
                          Consumer<Boolean> tickHandler,
                          RandomNumberGenerator random) {
+            this(owner, intervalNs, blockSize, attackStartTick, attackEndTick,
+                    tickHandler, random, new ScheduleProfile(0, 0, 1, 1, blockSize - 1, blockSize - 1));
+        }
+
+        public Scheduler(org.eclipse.mosaic.fed.application.app.AbstractApplication<?> owner,
+                         long intervalNs,
+                         int blockSize,
+                         long attackStartTick,
+                         long attackEndTick,
+                         Consumer<Boolean> tickHandler,
+                         RandomNumberGenerator random,
+                         ScheduleProfile profile) {
             this.owner = owner;
             this.intervalNs = intervalNs;
             this.blockSize = Math.max(1, blockSize);
@@ -175,18 +189,41 @@ public abstract class RsuAttackApp extends RsuSpatApp {
             this.attackEndTick = attackEndTick;
             this.tickHandler = tickHandler;
             this.random = random;
+            this.profile = profile;
+        }
+
+        public record ScheduleProfile(int initialDelayMinTicks,
+                                     int initialDelayMaxTicks,
+                                     int attackDurationMinTicks,
+                                     int attackDurationMaxTicks,
+                                     int cooldownMinTicks,
+                                     int cooldownMaxTicks) {
+            public ScheduleProfile {
+                if (initialDelayMinTicks < 0 || initialDelayMaxTicks < initialDelayMinTicks
+                        || attackDurationMinTicks < 1
+                        || attackDurationMaxTicks < attackDurationMinTicks
+                        || cooldownMinTicks < 0 || cooldownMaxTicks < cooldownMinTicks) {
+                    throw new IllegalArgumentException("Invalid randomized attack schedule profile");
+                }
+            }
         }
 
         public void start() {
             if (running) return;
             tickNumber = 0;
-            currentTickInBlock = 0;
-            attackIndexInBlock = random.nextInt(blockSize);
+            initialDelayTicks = random.nextInt(
+                    profile.initialDelayMinTicks(), profile.initialDelayMaxTicks() + 1);
+            remainingAttackTicks = 0;
+            remainingCooldownTicks = 0;
             long scheduledTime = owner.getOs().getSimulationTime() + intervalNs;
             scheduledEvent = new Event(scheduledTime, owner, this);
             owner.getOs().getEventManager().addEvent(scheduledEvent);
             running = true;
-            owner.getLog().info("Scheduler started: interval={}ns blockSize={} attackIndex={}", intervalNs, blockSize, attackIndexInBlock);
+            owner.getLog().info(
+                    "Scheduler started: interval={}ns initialDelayTicks={} attackTicks={}..{} cooldownTicks={}..{}",
+                    intervalNs, initialDelayTicks, profile.attackDurationMinTicks(),
+                    profile.attackDurationMaxTicks(), profile.cooldownMinTicks(),
+                    profile.cooldownMaxTicks());
         }
 
         public void stop() {
@@ -204,25 +241,39 @@ public abstract class RsuAttackApp extends RsuSpatApp {
         public void handleEvent(Event event) {
             if (!running) return;
             long now = owner.getOs().getSimulationTime();
-            boolean isAttack = attackStartTick >= 0
-                    ? tickNumber >= attackStartTick && tickNumber <= attackEndTick
-                    : currentTickInBlock == attackIndexInBlock;
+            boolean isAttack;
+            if (attackStartTick >= 0) {
+                isAttack = tickNumber >= attackStartTick && tickNumber <= attackEndTick;
+            } else if (initialDelayTicks > 0) {
+                initialDelayTicks--;
+                isAttack = false;
+            } else if (remainingAttackTicks > 0) {
+                remainingAttackTicks--;
+                isAttack = true;
+                if (remainingAttackTicks == 0) {
+                    remainingCooldownTicks = random.nextInt(
+                            profile.cooldownMinTicks(), profile.cooldownMaxTicks() + 1);
+                }
+            } else if (remainingCooldownTicks > 0) {
+                remainingCooldownTicks--;
+                isAttack = false;
+            } else {
+                isAttack = true;
+                remainingAttackTicks = random.nextInt(
+                        profile.attackDurationMinTicks(), profile.attackDurationMaxTicks() + 1) - 1;
+                if (remainingAttackTicks == 0) {
+                    remainingCooldownTicks = random.nextInt(
+                            profile.cooldownMinTicks(), profile.cooldownMaxTicks() + 1);
+                }
+            }
 
             // Debug logging to diagnose unexpected attack frequency
-            owner.getLog().debug("Scheduler tick: now={} owner={} tick={} blockTick={} attackIndex={} isAttack={}",
-                    now, owner.getOs().getId(), tickNumber, currentTickInBlock, attackIndexInBlock, isAttack);
+            owner.getLog().debug("Scheduler tick: now={} owner={} tick={} isAttack={}",
+                    now, owner.getOs().getId(), tickNumber, isAttack);
 
-            try {
-                tickHandler.accept(isAttack);
-            } catch (Exception e) {
-                owner.getLog().error("Error in scheduler tick handler", e);
-            }
+            tickHandler.accept(isAttack);
 
-            currentTickInBlock++;
             tickNumber++;
-            if (currentTickInBlock >= blockSize) {
-                currentTickInBlock = 0;
-            }
 
             // schedule next at the exact interval
             scheduledEvent = new Event(now + intervalNs, owner, this);

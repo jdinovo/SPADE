@@ -32,6 +32,8 @@ public class DosSpatApp extends RsuAttackApp {
         FullSpatm attackMessage = new FullSpatm(routing, createOneFilledSpatContent());
         AttackLogger.getInstance().markMessageMalicious(String.valueOf(attackMessage.getId()), "DOS");
         getOs().getAdHocModule().sendV2xMessage(attackMessage);
+        AttackLogger.getInstance().logAttackMessageSent(
+                String.valueOf(attackMessage.getId()), getOs().getSimulationTime(), "DOS");
     }
 
     private FullSpatContent createOneFilledSpatContent() {

@@ -12,6 +12,7 @@ import org.example.spat.enums.TrafficLightState;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.DoubleSupplier;
 
 public class ImpersonationSpatApp extends StandaloneRsuAttackApp {
 
@@ -19,7 +20,7 @@ public class ImpersonationSpatApp extends StandaloneRsuAttackApp {
 
     @Override
     public void onMessageReceived(ReceivedV2xMessage receivedV2xMessage) {
-        if (template == null && receivedV2xMessage.getMessage() instanceof FullSpatm spatMessage) {
+        if (receivedV2xMessage.getMessage() instanceof FullSpatm spatMessage) {
             template = spatMessage.getContent();
         }
     }
@@ -30,21 +31,19 @@ public class ImpersonationSpatApp extends StandaloneRsuAttackApp {
             return;
         }
 
-        AttackLogger.getInstance().startAttack("IMPERSONATION", getOs().getSimulationTime());
-
-        List<IntersectionState> stateList = new ArrayList<>();
-        for (IntersectionState state : template.getIntersectionStateList()) {
-            List<IntersectionMovement> movements = new ArrayList<>();
-            for (IntersectionMovement movement : state.getMovementList()) {
-                TrafficLightState falseState = movement.getState() == TrafficLightState.RED
-                        ? TrafficLightState.GREEN : TrafficLightState.RED;
-                movements.add(new IntersectionMovement(
-                        movement.getSignalId(), falseState, movement.getTime()));
-            }
-            stateList.add(new IntersectionState(state.getId(), state.getStatus(), movements));
+        int eligibleCount = countEligible(template.getIntersectionStateList());
+        if (eligibleCount == 0) {
+            AttackLogger.getInstance().stopAttack("IMPERSONATION", getOs().getSimulationTime());
+            return;
         }
+        int forcedChange = getRandom().nextInt(0, eligibleCount);
+        double changedMovementFraction = 0.25 + getRandom().nextDouble() * 0.5;
+        List<IntersectionState> stateList = alterStates(
+                template.getIntersectionStateList(), forcedChange,
+                changedMovementFraction, () -> getRandom().nextDouble());
 
         FullSpatContent content = new FullSpatContent(getOs().getSimulationTime(), stateList);
+        AttackLogger.getInstance().startAttack("IMPERSONATION", getOs().getSimulationTime());
         MessageRouting routing = getOs().getAdHocModule().createMessageRouting()
                 .broadcast()
                 .geographical(new GeoCircle(getOs().getPosition(), 300))
@@ -53,6 +52,51 @@ public class ImpersonationSpatApp extends StandaloneRsuAttackApp {
         FullSpatm message = new FullSpatm(routing, content);
         AttackLogger.getInstance().markMessageMalicious(String.valueOf(message.getId()), "IMPERSONATION");
         getOs().getAdHocModule().sendV2xMessage(message);
+        AttackLogger.getInstance().logAttackMessageSent(
+                String.valueOf(message.getId()), getOs().getSimulationTime(), "IMPERSONATION");
+    }
+
+    static int countEligible(List<IntersectionState> states) {
+        int count = 0;
+        for (IntersectionState state : states) {
+            for (IntersectionMovement movement : state.getMovementList()) {
+                if (movement.getState() == TrafficLightState.RED
+                        || movement.getState() == TrafficLightState.GREEN) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    static List<IntersectionState> alterStates(
+            List<IntersectionState> states, int forcedChange, double fraction, DoubleSupplier random) {
+        int eligibleCount = countEligible(states);
+        if (forcedChange < 0 || forcedChange >= eligibleCount) {
+            throw new IllegalArgumentException("forced movement must be eligible");
+        }
+        int eligibleIndex = 0;
+        List<IntersectionState> stateList = new ArrayList<>();
+        for (IntersectionState state : states) {
+            List<IntersectionMovement> movements = new ArrayList<>();
+            for (IntersectionMovement movement : state.getMovementList()) {
+                TrafficLightState falseState = movement.getState();
+                if (falseState == TrafficLightState.RED || falseState == TrafficLightState.GREEN) {
+                    boolean change = eligibleIndex == forcedChange
+                            || random.getAsDouble() < fraction;
+                    eligibleIndex++;
+                    if (change) {
+                        falseState = falseState == TrafficLightState.RED
+                                ? TrafficLightState.GREEN : TrafficLightState.RED;
+                    }
+                }
+                movements.add(new IntersectionMovement(
+                        movement.getSignalId(), falseState, movement.getTime()));
+            }
+            stateList.add(new IntersectionState(state.getId(), state.getStatus(), movements));
+        }
+
+        return stateList;
     }
 
     @Override
